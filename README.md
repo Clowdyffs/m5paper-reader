@@ -49,4 +49,4 @@ The server is not part of this repo.
 
 ## License
 
-MIT (suggested — add `LICENSE` file before publishing).
+Apache 2.0
