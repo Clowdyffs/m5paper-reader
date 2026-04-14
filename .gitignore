@@ -1,0 +1,19 @@
+# Arduino build artifacts
+build/
+*.hex
+*.elf
+*.bin
+*.map
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+
+# Claude local
+.claude/settings.local.json
+
+# Local secrets
+config.h

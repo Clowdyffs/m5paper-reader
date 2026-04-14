@@ -1,0 +1,1299 @@
+/*
+ * M5Paper E-Reader v2
+ *
+ * Features:
+ *   - PSRAM page cache with background prefetch (±3 pages)
+ *   - Two-tier sleep: light sleep at 10s, true shutdown at 10min
+ *   - Instant offline restore via LittleFS page cache + NVS metadata
+ *   - Cover thumbnails in library view
+ *   - Loading indicator on page cache misses
+ *   - Jellyfin progress sync
+ *
+ * Libraries: M5Unified (>= 0.2.5), M5GFX (>= 0.2.7), ArduinoJson
+ * Board:     M5Paper, PSRAM: Enabled
+ */
+
+#include <M5Unified.h>
+#include <M5GFX.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <esp_sleep.h>
+#include <esp_wifi.h>
+#include <driver/gpio.h>
+#include <Preferences.h>
+#include <LittleFS.h>
+
+// ═══════════════════════════════════════════════════════════
+//  CONFIG
+// ═══════════════════════════════════════════════════════════
+
+#include "config.h"
+const char* WIFI_SSID   = CFG_WIFI_SSID;
+const char* WIFI_PASS   = CFG_WIFI_PASS;
+const char* SERVER_HOST = CFG_SERVER_HOST;
+const int   SERVER_PORT = CFG_SERVER_PORT;
+
+#define SCREEN_W    540
+#define SCREEN_H    960
+
+#define ZONE_PREV   (SCREEN_W / 3)       // left third
+#define ZONE_NEXT   (SCREEN_W * 2 / 3)   // right third
+
+#define DEBOUNCE_MS     200
+#define IDLE_SLEEP_MS   10000   // light sleep after 10s idle
+#define SHUTDOWN_MS     600000  // shutdown after 10 min idle
+#define PREFETCH_AHEAD  3       // cache N pages forward
+#define PREFETCH_BEHIND 2       // cache N pages backward
+#define CACHE_SLOTS     8       // total PSRAM cache slots
+
+// Touch interrupt pin (GT911 INT on M5Paper)
+#define TOUCH_INT_PIN   36
+// Button GPIOs
+#define BTN_A_PIN       37
+#define BTN_B_PIN       38
+#define BTN_C_PIN       39
+
+// ═══════════════════════════════════════════════════════════
+//  PAGE CACHE (in PSRAM)
+// ═══════════════════════════════════════════════════════════
+
+struct CachedPage {
+    int      pageNum;    // -1 = empty
+    uint8_t* data;       // PSRAM buffer
+    int      dataLen;
+};
+
+CachedPage pageCache[CACHE_SLOTS];
+SemaphoreHandle_t cacheMutex;
+TaskHandle_t prefetchTask = NULL;
+volatile int prefetchCenter = -1;
+volatile bool prefetchRunning = false;
+volatile bool prefetchDone = true;     // all pages cached for current center
+volatile bool progressSynced = true;   // current page synced to server
+volatile bool syncNeeded = false;      // signal prefetch worker to sync
+volatile int  syncPage   = -1;         // page number to sync
+
+// WiFi power management
+volatile bool wifiNeeded = false;
+
+// Server sync after offline restore
+volatile bool serverCheckNeeded = false;
+volatile bool pageChanged = false;
+
+// ═══════════════════════════════════════════════════════════
+//  THUMBNAIL CACHE (in PSRAM)
+// ═══════════════════════════════════════════════════════════
+
+struct Thumbnail {
+    uint8_t* data;
+    int      dataLen;
+    bool     tried;     // true = already attempted fetch (even if failed)
+};
+
+struct RestoreData {
+    char bookId[40];
+    char bookTitle[128];
+    int  curPage;
+    int  totalPages;
+    bool valid;
+};
+
+Thumbnail thumbs[32];
+
+void initThumbs() {
+    for (int i = 0; i < 32; i++) {
+        thumbs[i].data = nullptr;
+        thumbs[i].dataLen = 0;
+        thumbs[i].tried = false;
+    }
+}
+
+void clearThumbs() {
+    for (int i = 0; i < 32; i++) {
+        if (thumbs[i].data) free(thumbs[i].data);
+        thumbs[i].data = nullptr;
+        thumbs[i].dataLen = 0;
+        thumbs[i].tried = false;
+    }
+}
+
+void initCache() {
+    cacheMutex = xSemaphoreCreateMutex();
+    for (int i = 0; i < CACHE_SLOTS; i++) {
+        pageCache[i].pageNum = -1;
+        pageCache[i].data = nullptr;
+        pageCache[i].dataLen = 0;
+    }
+}
+
+// Find a cached page, returns slot index or -1
+int cacheFind(int pageNum) {
+    for (int i = 0; i < CACHE_SLOTS; i++) {
+        if (pageCache[i].pageNum == pageNum && pageCache[i].data != nullptr)
+            return i;
+    }
+    return -1;
+}
+
+// Evict the page furthest from `center`
+int cacheEvictFurthest(int center) {
+    int worst = -1, worstDist = -1;
+    for (int i = 0; i < CACHE_SLOTS; i++) {
+        if (pageCache[i].pageNum == -1) return i;  // empty slot
+        int dist = abs(pageCache[i].pageNum - center);
+        if (dist > worstDist) {
+            worstDist = dist;
+            worst = i;
+        }
+    }
+    // Free the evicted slot
+    if (worst >= 0 && pageCache[worst].data) {
+        free(pageCache[worst].data);
+        pageCache[worst].data = nullptr;
+        pageCache[worst].dataLen = 0;
+        pageCache[worst].pageNum = -1;
+    }
+    return worst;
+}
+
+// Store page data in cache
+void cacheStore(int pageNum, uint8_t* data, int len, int center) {
+    xSemaphoreTake(cacheMutex, portMAX_DELAY);
+    int slot = cacheFind(pageNum);
+    if (slot >= 0) {
+        // Already cached
+        xSemaphoreGive(cacheMutex);
+        free(data);
+        return;
+    }
+    slot = cacheEvictFurthest(center);
+    if (slot >= 0) {
+        pageCache[slot].pageNum = pageNum;
+        pageCache[slot].data = data;
+        pageCache[slot].dataLen = len;
+    } else {
+        free(data);
+    }
+    xSemaphoreGive(cacheMutex);
+}
+
+// Retrieve page from cache (caller must NOT free the pointer)
+bool cacheGet(int pageNum, uint8_t** outData, int* outLen) {
+    xSemaphoreTake(cacheMutex, portMAX_DELAY);
+    int slot = cacheFind(pageNum);
+    if (slot >= 0) {
+        *outData = pageCache[slot].data;
+        *outLen  = pageCache[slot].dataLen;
+        xSemaphoreGive(cacheMutex);
+        return true;
+    }
+    xSemaphoreGive(cacheMutex);
+    return false;
+}
+
+void cacheClear() {
+    xSemaphoreTake(cacheMutex, portMAX_DELAY);
+    for (int i = 0; i < CACHE_SLOTS; i++) {
+        if (pageCache[i].data) free(pageCache[i].data);
+        pageCache[i].data = nullptr;
+        pageCache[i].dataLen = 0;
+        pageCache[i].pageNum = -1;
+    }
+    xSemaphoreGive(cacheMutex);
+}
+
+// ═══════════════════════════════════════════════════════════
+//  APP STATE
+// ═══════════════════════════════════════════════════════════
+
+enum State { S_BOOT, S_LIBRARY, S_LOADING, S_READING, S_ERROR };
+State state = S_BOOT;
+
+struct Book {
+    char id[40];
+    char title[128];
+    char author[64];
+    int  page;
+};
+
+Book  books[32];
+int   bookCount  = 0;
+int   libScroll  = 0;
+
+char  curBookId[40]     = {};
+char  curBookTitle[128] = {};
+int   curPage    = 0;
+int   totalPages = 0;
+
+unsigned long lastInput   = 0;
+unsigned long lastActivity = 0;
+unsigned long errorMillis  = 0;
+
+// NVS helpers for shutdown/restore
+void saveBookToNVS() {
+    Preferences prefs;
+    prefs.begin("reader", false);
+    prefs.putString("bookId", curBookId);
+    prefs.putBool("wasReading", state == S_READING);
+    prefs.putInt("curPage", curPage);
+    prefs.putInt("totalPages", totalPages);
+    prefs.putString("bookTitle", curBookTitle);
+    prefs.end();
+}
+
+RestoreData getRestoreData() {
+    RestoreData rd = {};
+    rd.valid = false;
+    Preferences prefs;
+    prefs.begin("reader", true);
+    bool wasReading = prefs.getBool("wasReading", false);
+    if (wasReading) {
+        prefs.getString("bookId", rd.bookId, sizeof(rd.bookId));
+        prefs.getString("bookTitle", rd.bookTitle, sizeof(rd.bookTitle));
+        rd.curPage = prefs.getInt("curPage", 0);
+        rd.totalPages = prefs.getInt("totalPages", 1);
+        rd.valid = (rd.bookId[0] != '\0');
+    }
+    prefs.end();
+    return rd;
+}
+
+void clearNVSBook() {
+    Preferences prefs;
+    prefs.begin("reader", false);
+    prefs.putBool("wasReading", false);
+    prefs.end();
+}
+
+// Persist current page JPEG to flash for instant restore
+void savePageToFS() {
+    uint8_t* data = nullptr;
+    int len = 0;
+    if (!cacheGet(curPage, &data, &len)) {
+        Serial.println("FS: no cached page to save");
+        return;
+    }
+    File f = LittleFS.open("/page.jpg", "w");
+    if (!f) {
+        Serial.println("FS: failed to open /page.jpg for writing");
+        return;
+    }
+    size_t written = f.write(data, len);
+    f.close();
+    Serial.printf("FS: saved page JPEG (%d bytes)\n", written);
+}
+
+// Load cached JPEG from flash into PSRAM. Caller must free the returned pointer.
+uint8_t* loadPageFromFS(int* outLen) {
+    File f = LittleFS.open("/page.jpg", "r");
+    if (!f) {
+        Serial.println("FS: no cached page file");
+        return nullptr;
+    }
+    int size = f.size();
+    if (size <= 0) { f.close(); return nullptr; }
+    uint8_t* buf = (uint8_t*)ps_malloc(size);
+    if (!buf) { f.close(); return nullptr; }
+    int got = f.read(buf, size);
+    f.close();
+    if (got != size) { free(buf); return nullptr; }
+    *outLen = size;
+    Serial.printf("FS: loaded page JPEG (%d bytes)\n", size);
+    return buf;
+}
+
+// ═══════════════════════════════════════════════════════════
+//  HELPERS
+// ═══════════════════════════════════════════════════════════
+
+String serverBase() {
+    return "http://" + String(SERVER_HOST) + ":" + String(SERVER_PORT);
+}
+
+bool debounce() {
+    if (millis() - lastInput < DEBOUNCE_MS) return false;
+    lastInput = millis();
+    lastActivity = millis();
+    return true;
+}
+
+void drawCentered(const char* text, int y) {
+    int tw = M5.Display.textWidth(text);
+    M5.Display.drawString(text, (SCREEN_W - tw) / 2, y);
+}
+
+// Word-wrap text to fit within maxW pixels, up to maxLines lines
+// Returns number of lines written
+int wordWrap(const char* text, int maxW, int maxLines, char out[][48]) {
+    int lines = 0;
+    const char* p = text;
+
+    while (*p && lines < maxLines) {
+        char line[48] = {};
+        int lineLen = 0;
+        int lastSpace = -1;
+
+        while (*p && lineLen < 47) {
+            line[lineLen] = *p;
+            if (*p == ' ') lastSpace = lineLen;
+            lineLen++;
+            line[lineLen] = '\0';
+
+            if (M5.Display.textWidth(line) > maxW) {
+                lineLen--;
+                line[lineLen] = '\0';
+
+                if (lines == maxLines - 1) {
+                    // Last allowed line — truncate with ..
+                    if (lineLen > 2) {
+                        line[lineLen - 2] = '.';
+                        line[lineLen - 1] = '.';
+                    }
+                    strlcpy(out[lines], line, 48);
+                    return lines + 1;
+                }
+
+                // Break at last space if possible
+                if (lastSpace > 0) {
+                    line[lastSpace] = '\0';
+                    p = text + (p - text) - (lineLen - lastSpace) + 1;
+                }
+                break;
+            }
+            p++;
+        }
+
+        if (lineLen > 0) {
+            strlcpy(out[lines], line, 48);
+            lines++;
+        }
+
+        // Skip leading spaces on next line
+        while (*p == ' ') p++;
+    }
+
+    return lines;
+}
+
+void showMessage(const char* line1, const char* line2 = nullptr) {
+    M5.Display.setEpdMode(epd_quality);
+    M5.Display.fillScreen(TFT_WHITE);
+    M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
+    M5.Display.setTextSize(3);
+    drawCentered(line1, SCREEN_H / 2 - 50);
+    if (line2) {
+        M5.Display.setTextSize(2);
+        drawCentered(line2, SCREEN_H / 2 + 10);
+    }
+    M5.Display.display();
+}
+
+// ═══════════════════════════════════════════════════════════
+//  NETWORK
+// ═══════════════════════════════════════════════════════════
+
+bool wifiConnected() {
+    return WiFi.status() == WL_CONNECTED;
+}
+
+bool connectWiFi() {
+    if (wifiConnected()) return true;
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    Serial.printf("WiFi: connecting to %s ", WIFI_SSID);
+    for (int i = 0; i < 40 && !wifiConnected(); i++) {
+        delay(500);
+        Serial.print(".");
+    }
+    Serial.println();
+    if (wifiConnected()) {
+        Serial.printf("WiFi: %s\n", WiFi.localIP().toString().c_str());
+        return true;
+    }
+    return false;
+}
+
+// Lazy WiFi — connect only when needed
+bool ensureWiFi() {
+    wifiNeeded = true;
+    return connectWiFi();
+}
+
+void shutdownWiFi() {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    esp_wifi_stop();
+    delay(10);  // let radio fully power down
+    wifiNeeded = false;
+    Serial.println("WiFi: off");
+}
+
+// Download a page JPEG into a newly allocated PSRAM buffer.
+// Caller owns the buffer (must free or store in cache).
+uint8_t* fetchPageRaw(const char* bookId, int page, int* outLen) {
+    if (!ensureWiFi()) return nullptr;
+
+    String url = serverBase() + "/api/books/" + bookId
+               + "/page/" + String(page) + "?quality=80";
+
+    HTTPClient http;
+    http.begin(url);
+    http.setTimeout(15000);
+    int code = http.GET();
+
+    if (code != 200) {
+        http.end();
+        return nullptr;
+    }
+
+    int size = http.getSize();
+    if (size <= 0) { http.end(); return nullptr; }
+
+    uint8_t* buf = (uint8_t*)ps_malloc(size);
+    if (!buf) { http.end(); return nullptr; }
+
+    WiFiClient* s = http.getStreamPtr();
+    int got = 0;
+    while (got < size) {
+        int r = s->readBytes(buf + got, size - got);
+        if (r <= 0) break;
+        got += r;
+    }
+    http.end();
+
+    if (got < size) {
+        free(buf);
+        return nullptr;
+    }
+
+    *outLen = size;
+    return buf;
+}
+
+void syncProgress(int page) {
+    if (curBookId[0] == '\0') return;
+    if (state == S_ERROR || state == S_BOOT) return;
+    if (!ensureWiFi()) return;
+    HTTPClient http;
+    http.begin(serverBase() + "/api/books/" + curBookId
+             + "/progress?page=" + String(page));
+    http.setTimeout(5000);
+    http.POST("");
+    http.end();
+}
+
+void fetchThumb(int idx) {
+    if (idx < 0 || idx >= bookCount) return;
+    if (thumbs[idx].tried) return;
+    thumbs[idx].tried = true;
+
+    if (!ensureWiFi()) return;
+
+    String url = serverBase() + "/api/books/" + books[idx].id
+               + "/cover?w=80&h=110";
+
+    HTTPClient http;
+    http.begin(url);
+    http.setTimeout(10000);
+    int code = http.GET();
+
+    if (code != 200) { http.end(); return; }
+
+    int size = http.getSize();
+    if (size <= 0) { http.end(); return; }
+
+    uint8_t* buf = (uint8_t*)ps_malloc(size);
+    if (!buf) { http.end(); return; }
+
+    WiFiClient* s = http.getStreamPtr();
+    int got = 0;
+    while (got < size) {
+        int r = s->readBytes(buf + got, size - got);
+        if (r <= 0) break;
+        got += r;
+    }
+    http.end();
+
+    if (got < size) { free(buf); return; }
+
+    thumbs[idx].data = buf;
+    thumbs[idx].dataLen = size;
+    Serial.printf("[thumb] cached cover %d (%d bytes)\n", idx, size);
+}
+
+// ═══════════════════════════════════════════════════════════
+//  PREFETCH TASK (runs on core 0)
+// ═══════════════════════════════════════════════════════════
+
+void prefetchWorker(void* param) {
+    while (prefetchRunning) {
+        // Wait for notification (page change) instead of polling
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5000));
+
+        // Check server for page drift after offline restore
+        if (serverCheckNeeded && prefetchRunning) {
+            serverCheckNeeded = false;
+            if (ensureWiFi()) {
+                HTTPClient http;
+                http.begin(serverBase() + "/api/books/" + curBookId);
+                http.setTimeout(15000);
+                int code = http.GET();
+                if (code == 200) {
+                    String body = http.getString();
+                    http.end();
+                    StaticJsonDocument<512> doc;
+                    deserializeJson(doc, body);
+                    int serverPage  = doc["current_page"] | curPage;
+                    int serverTotal = doc["total_pages"]   | totalPages;
+                    const char* serverTitle = doc["title"] | curBookTitle;
+                    strlcpy(curBookTitle, serverTitle, sizeof(curBookTitle));
+                    totalPages = serverTotal;
+                    if (serverPage != curPage) {
+                        Serial.printf("[prefetch] page drift: local=%d server=%d\n", curPage, serverPage);
+                        curPage = serverPage;
+                        prefetchCenter = curPage;
+                        cacheClear();
+                        pageChanged = true;
+                    }
+                } else {
+                    http.end();
+                    Serial.println("[prefetch] server check failed, using local state");
+                }
+            }
+        }
+
+        // Handle progress sync request (non-blocking for main loop)
+        if (syncNeeded && prefetchRunning) {
+            int pg = syncPage;
+            syncNeeded = false;
+            Serial.printf("[prefetch] syncing progress to page %d\n", pg);
+            syncProgress(pg);
+        }
+
+        if (!prefetchRunning || curBookId[0] == '\0' || prefetchCenter < 0) {
+            continue;
+        }
+
+        int center = prefetchCenter;
+
+        // Prefetch in order: center, +1, +2, +3, -1, -2
+        int order[PREFETCH_AHEAD + PREFETCH_BEHIND + 1];
+        int count = 0;
+        order[count++] = center;
+        for (int i = 1; i <= PREFETCH_AHEAD; i++) {
+            if (center + i < totalPages) order[count++] = center + i;
+        }
+        for (int i = 1; i <= PREFETCH_BEHIND; i++) {
+            if (center - i >= 0) order[count++] = center - i;
+        }
+
+        bool allCached = true;
+        for (int i = 0; i < count; i++) {
+            // Abort if user moved to a different page
+            if (prefetchCenter != center) { allCached = false; break; }
+            if (!prefetchRunning) break;
+
+            int pg = order[i];
+            uint8_t* dummy; int dummyLen;
+            if (cacheGet(pg, &dummy, &dummyLen)) continue;  // already cached
+
+            allCached = false;
+
+            // Fetch
+            int len = 0;
+            uint8_t* data = fetchPageRaw(curBookId, pg, &len);
+            if (data) {
+                cacheStore(pg, data, len, center);
+                Serial.printf("[prefetch] cached page %d (%d KB)\n", pg, len / 1024);
+            }
+
+            vTaskDelay(pdMS_TO_TICKS(50));  // small yield between fetches
+        }
+
+        if (allCached) {
+            prefetchDone = true;
+            Serial.println("[prefetch] all pages cached");
+        }
+
+        // Check for sync requests that arrived during prefetch
+        if (syncNeeded && prefetchRunning) {
+            int pg = syncPage;
+            syncNeeded = false;
+            Serial.printf("[prefetch] syncing progress to page %d\n", pg);
+            syncProgress(pg);
+        }
+
+        // WiFi stays on while reading — shut down happens at sleep time
+    }
+    // Task was asked to stop — clean up and self-delete
+    prefetchTask = NULL;
+    vTaskDelete(NULL);
+}
+
+void startPrefetch() {
+    prefetchRunning = true;
+    if (prefetchTask == NULL) {
+        xTaskCreatePinnedToCore(
+            prefetchWorker, "prefetch", 8192, NULL, 1, &prefetchTask, 0
+        );
+    }
+}
+
+void stopPrefetch() {
+    prefetchRunning = false;
+    if (prefetchTask) {
+        // Wake the task so it sees prefetchRunning==false and exits
+        xTaskNotifyGive(prefetchTask);
+        // Wait for the task to self-delete (up to 10s for in-flight HTTP to finish)
+        for (int i = 0; i < 200 && prefetchTask != NULL; i++) {
+            delay(50);
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  POWER MANAGEMENT
+// ═══════════════════════════════════════════════════════════
+
+// Configure GPIO wake sources for light sleep
+void configureGpioWake() {
+    gpio_wakeup_enable((gpio_num_t)TOUCH_INT_PIN, GPIO_INTR_LOW_LEVEL);
+    gpio_wakeup_enable((gpio_num_t)BTN_A_PIN, GPIO_INTR_LOW_LEVEL);
+    gpio_wakeup_enable((gpio_num_t)BTN_B_PIN, GPIO_INTR_LOW_LEVEL);
+    gpio_wakeup_enable((gpio_num_t)BTN_C_PIN, GPIO_INTR_LOW_LEVEL);
+    esp_sleep_enable_gpio_wakeup();
+}
+
+// Process the input that woke the device from sleep
+void handleWakeInput() {
+    // Small delay for GPIO to settle
+    delay(20);
+
+    // Check which button is still LOW (was pressed to wake)
+    if (digitalRead(BTN_A_PIN) == LOW) {
+        Serial.println("Wake: BtnA");
+        if (state == S_READING) turnPage(-1);
+        else if (state == S_LIBRARY && libScroll > 0) {
+            int vis = (SCREEN_H - 70 - 20) / 130;
+            libScroll = max(0, libScroll - vis);
+            drawLibrary();
+        }
+    } else if (digitalRead(BTN_C_PIN) == LOW) {
+        Serial.println("Wake: BtnC");
+        if (state == S_READING) turnPage(+1);
+        else if (state == S_LIBRARY) {
+            int vis = (SCREEN_H - 70 - 20) / 130;
+            if (libScroll + vis < bookCount) { libScroll += vis; drawLibrary(); }
+        }
+    } else if (digitalRead(BTN_B_PIN) == LOW) {
+        Serial.println("Wake: BtnB");
+        if (state == S_READING) backToLibrary();
+    } else {
+        // Touch wake — GT911 INT fired. Poll touch point directly.
+        Serial.println("Wake: Touch");
+        M5.update();
+        delay(10);
+        M5.update();
+
+        if (M5.Touch.getCount() > 0) {
+            auto t = M5.Touch.getDetail();
+            int x = t.x, y = t.y;
+            Serial.printf("Wake touch: (%d, %d)\n", x, y);
+
+            switch (state) {
+                case S_LIBRARY: {
+                    int idx = bookFromY(y);
+                    if (idx >= 0) openBook(idx);
+                    break;
+                }
+                case S_READING:
+                    if      (x < ZONE_PREV) turnPage(-1);
+                    else if (x > ZONE_NEXT) turnPage(+1);
+                    else                     backToLibrary();
+                    break;
+                case S_ERROR:
+                    state = S_BOOT;
+                    break;
+                default: break;
+            }
+        } else {
+            Serial.println("Wake: touch INT but no point detected");
+        }
+    }
+}
+
+// Draw a small "Zzz" sleep indicator in top-right corner (partial update)
+void drawSleepIcon() {
+    M5.Display.setEpdMode(epd_fastest);
+    M5.Display.fillRect(SCREEN_W - 70, 0, 70, 30, TFT_WHITE);
+    M5.Display.setTextSize(2);
+    M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
+    M5.Display.drawString("Zzz", SCREEN_W - 60, 6);
+    M5.Display.display();
+}
+
+void enterShutdown() {
+    Serial.println("Entering shutdown...");
+
+    stopPrefetch();
+    savePageToFS();         // save page JPEG to flash while cache is valid
+    syncProgress(curPage);  // best-effort server sync
+    shutdownWiFi();
+    saveBookToNVS();        // includes page number + metadata
+
+    drawSleepIcon();
+
+    M5.Display.sleep();
+    M5.Display.waitDisplay();
+
+    // Clear all wake sources left over from light sleep (touch INT pin
+    // sits LOW and would immediately wake the ESP32 from deep sleep)
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+    gpio_wakeup_disable((gpio_num_t)TOUCH_INT_PIN);
+    gpio_wakeup_disable((gpio_num_t)BTN_A_PIN);
+    gpio_wakeup_disable((gpio_num_t)BTN_B_PIN);
+    gpio_wakeup_disable((gpio_num_t)BTN_C_PIN);
+
+    Serial.flush();
+    M5.Power.powerOff();
+}
+
+void enterLightSleep() {
+    Serial.println("Entering light sleep...");
+
+    shutdownWiFi();
+    
+    Serial.flush();
+
+    configureGpioWake();
+    esp_sleep_enable_timer_wakeup((uint64_t)SHUTDOWN_MS * 1000ULL);
+
+    esp_light_sleep_start();
+
+    // ── Woke up ──
+    if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER) {
+        Serial.println("Light sleep timer expired, entering shutdown");
+        enterShutdown();
+        // never returns
+    }
+
+    Serial.println("Woke from light sleep (user input)");
+
+    lastActivity = millis();
+    lastInput = millis();
+
+    // Handle user input first — renders cached page instantly without WiFi
+    handleWakeInput();
+    lastInput = millis();   // suppress duplicate touch in next loop() iteration
+
+    // Notify prefetch task to resume (WiFi reconnects lazily on cache miss)
+    if (state == S_READING && prefetchTask) {
+        xTaskNotifyGive(prefetchTask);
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  LIBRARY
+// ═══════════════════════════════════════════════════════════
+
+bool loadLibrary() {
+    clearThumbs();
+    if (!ensureWiFi()) return false;
+    HTTPClient http;
+    http.begin(serverBase() + "/api/books");
+    http.setTimeout(15000);
+    int code = http.GET();
+    if (code != 200) { http.end(); return false; }
+
+    String body = http.getString();
+    http.end();
+
+    DynamicJsonDocument doc(16384);
+    if (deserializeJson(doc, body)) return false;
+
+    bookCount = 0;
+    for (JsonObject b : doc["books"].as<JsonArray>()) {
+        if (bookCount >= 32) break;
+        strlcpy(books[bookCount].id,     b["id"]     | "", sizeof(books[0].id));
+        strlcpy(books[bookCount].title,  b["title"]  | "Untitled", sizeof(books[0].title));
+        strlcpy(books[bookCount].author, b["author"] | "Unknown",  sizeof(books[0].author));
+        books[bookCount].page = b["current_page"] | 0;
+        bookCount++;
+    }
+    Serial.printf("Library: %d books\n", bookCount);
+    return true;
+}
+
+void drawLibrary() {
+    M5.Display.setEpdMode(epd_quality);
+    M5.Display.fillScreen(TFT_WHITE);
+
+    // Header
+    M5.Display.fillRect(0, 0, SCREEN_W, 60, TFT_BLACK);
+    M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+    M5.Display.setTextSize(3);
+    drawCentered("Library", 18);
+
+    M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
+
+    const int itemH   = 130;
+    const int startY  = 70;
+    const int thumbW  = 80;
+    const int thumbH  = 110;
+    const int textX   = 115;
+    const int textW   = SCREEN_W - textX - 30;
+    const int visible = (SCREEN_H - startY - 20) / itemH;
+
+    // Fetch thumbnails for visible books
+    for (int i = 0; i < visible && (libScroll + i) < bookCount; i++) {
+        fetchThumb(libScroll + i);
+    }
+
+    for (int i = 0; i < visible && (libScroll + i) < bookCount; i++) {
+        int idx = libScroll + i;
+        int y   = startY + i * itemH;
+
+        M5.Display.drawRect(20, y, SCREEN_W - 40, itemH - 10, TFT_BLACK);
+
+        // Cover thumbnail
+        if (thumbs[idx].data) {
+            M5.Display.drawJpg(thumbs[idx].data, thumbs[idx].dataLen,
+                               25, y + 5, thumbW, thumbH);
+        } else {
+            M5.Display.drawRect(25, y + 5, thumbW, thumbH, TFT_DARKGREY);
+        }
+
+        // Title (word-wrapped, up to 2 lines)
+        M5.Display.setTextSize(3);
+        M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
+        char titleLines[2][48];
+        int nLines = wordWrap(books[idx].title, textW, 2, titleLines);
+        int titleY = y + 10;
+        for (int l = 0; l < nLines; l++) {
+            M5.Display.drawString(titleLines[l], textX, titleY + l * 28);
+        }
+
+        // Author
+        int authorY = titleY + nLines * 28 + 4;
+        M5.Display.setTextSize(2);
+        M5.Display.setTextColor(TFT_DARKGREY, TFT_WHITE);
+        M5.Display.drawString(books[idx].author, textX, authorY);
+
+        // Page progress
+        if (books[idx].page > 0) {
+            char prog[32];
+            snprintf(prog, sizeof(prog), "Page %d", books[idx].page);
+            M5.Display.drawString(prog, textX, authorY + 22);
+        }
+    }
+
+    M5.Display.setTextSize(2);
+    M5.Display.setTextColor(TFT_DARKGREY, TFT_WHITE);
+    if (libScroll > 0) drawCentered("^ scroll up ^", startY - 18);
+    if (libScroll + visible < bookCount) drawCentered("v scroll down v", SCREEN_H - 22);
+
+    M5.Display.display();
+}
+
+int bookFromY(int y) {
+    const int startY = 70, itemH = 130;
+    if (y < startY) return -1;
+    int idx = (y - startY) / itemH + libScroll;
+    return (idx >= 0 && idx < bookCount) ? idx : -1;
+}
+
+// ═══════════════════════════════════════════════════════════
+//  READING
+// ═══════════════════════════════════════════════════════════
+
+bool openBook(int idx) {
+    state = S_LOADING;
+    showMessage("Opening...", books[idx].title);
+
+    if (!ensureWiFi()) {
+        curBookId[0] = '\0';
+        showMessage("No WiFi", "Retrying in 5s | Tap to retry");
+        state = S_ERROR;
+        errorMillis = millis();
+        return false;
+    }
+
+    HTTPClient http;
+    http.begin(serverBase() + "/api/books/" + books[idx].id);
+    http.setTimeout(30000);
+    int code = http.GET();
+    if (code != 200) {
+        http.end();
+        curBookId[0] = '\0';
+        showMessage("Failed to open", "Retrying in 5s | Tap to retry");
+        state = S_ERROR;
+        errorMillis = millis();
+        return false;
+    }
+
+    String body = http.getString();
+    http.end();
+
+    StaticJsonDocument<512> doc;
+    deserializeJson(doc, body);
+    totalPages = doc["total_pages"] | 1;
+    curPage    = doc["current_page"] | 0;
+
+    strlcpy(curBookId,    books[idx].id,    sizeof(curBookId));
+    strlcpy(curBookTitle, books[idx].title,  sizeof(curBookTitle));
+
+    Serial.printf("Book: %s — %d pages, resume %d\n", curBookTitle, totalPages, curPage);
+
+    cacheClear();
+    state = S_READING;
+    prefetchDone = false;
+    progressSynced = false;
+
+    // Show page (will fetch directly if not cached yet)
+    bool ok = showPage(curPage);
+
+    // Start background prefetch
+    prefetchCenter = curPage;
+    startPrefetch();
+    if (prefetchTask) xTaskNotifyGive(prefetchTask);
+
+    return ok;
+}
+
+bool showPage(int page) {
+    if (page < 0 || page >= totalPages) return false;
+
+    uint8_t* data = nullptr;
+    int len = 0;
+    bool fromCache = false;
+
+    // Try cache first
+    if (cacheGet(page, &data, &len)) {
+        Serial.printf("Page %d/%d [CACHE HIT] %dKB\n", page + 1, totalPages, len / 1024);
+        fromCache = true;
+    } else {
+        // Cache miss — show loading indicator in top-right, then fetch
+        Serial.printf("Page %d/%d [FETCHING]\n", page + 1, totalPages);
+        M5.Display.setEpdMode(epd_fastest);
+        M5.Display.fillRect(SCREEN_W - 120, 0, 120, 24, TFT_WHITE);
+        M5.Display.setTextSize(2);
+        M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
+        M5.Display.drawString("Loading...", SCREEN_W - 115, 4);
+        M5.Display.display();
+
+        data = fetchPageRaw(curBookId, page, &len);
+        if (!data) return false;
+    }
+
+    // Display FIRST — this is the priority
+    M5.Display.setEpdMode(epd_quality);
+    M5.Display.drawJpg(data, len, 0, 0, SCREEN_W, SCREEN_H);
+
+    // Battery percentage overlay (top-left)
+    int batt = M5.Power.getBatteryLevel();
+    char battStr[8];
+    snprintf(battStr, sizeof(battStr), "%d%%", batt);
+    M5.Display.setTextSize(2);
+    M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
+    M5.Display.fillRect(0, 0, 60, 22, TFT_WHITE);
+    M5.Display.drawString(battStr, 4, 4);
+
+    M5.Display.display();
+
+    curPage = page;
+
+    // Store in cache after display (if it was a miss)
+    if (!fromCache) {
+        // Cache takes ownership of data pointer
+        cacheStore(page, data, len, page);
+    }
+
+    return true;
+}
+
+void turnPage(int delta) {
+    int target = curPage + delta;
+    if (target < 0 || target >= totalPages) return;
+
+    prefetchDone = false;
+    progressSynced = false;
+    showPage(target);
+    prefetchCenter = curPage;
+    if (prefetchTask) xTaskNotifyGive(prefetchTask);
+}
+
+void backToLibrary() {
+    stopPrefetch();
+    syncProgress(curPage);  // blocking here is fine, we're changing screens
+    cacheClear();
+
+    curBookId[0] = '\0';
+    prefetchDone = true;
+    progressSynced = true;
+    state = S_LIBRARY;
+    loadLibrary();
+    drawLibrary();
+}
+
+// ═══════════════════════════════════════════════════════════
+//  INPUT
+// ═══════════════════════════════════════════════════════════
+
+void handleTouch() {
+    auto t = M5.Touch.getDetail();
+    if (!t.wasClicked()) return;
+    if (!debounce()) return;
+
+    int x = t.x, y = t.y;
+    Serial.printf("Touch: (%d, %d)\n", x, y);
+
+    switch (state) {
+        case S_LIBRARY: {
+            int idx = bookFromY(y);
+            if (idx >= 0) openBook(idx);
+            break;
+        }
+        case S_READING:
+            if      (x < ZONE_PREV) turnPage(-1);
+            else if (x > ZONE_NEXT) turnPage(+1);
+            else                     backToLibrary();
+            break;
+        case S_ERROR:
+            state = S_BOOT;
+            break;
+        default: break;
+    }
+}
+
+void handleButtons() {
+    if (M5.BtnA.wasClicked() && debounce()) {
+        if (state == S_READING) turnPage(-1);
+        else if (state == S_LIBRARY && libScroll > 0) {
+            int vis = (SCREEN_H - 70 - 20) / 130;
+            libScroll = max(0, libScroll - vis);
+            drawLibrary();
+        }
+    }
+    if (M5.BtnC.wasClicked() && debounce()) {
+        if (state == S_READING) turnPage(+1);
+        else if (state == S_LIBRARY) {
+            int vis = (SCREEN_H - 70 - 20) / 130;
+            if (libScroll + vis < bookCount) { libScroll += vis; drawLibrary(); }
+        }
+    }
+    if (M5.BtnB.wasClicked() && debounce()) {
+        if (state == S_READING) backToLibrary();
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  SETUP & LOOP
+// ═══════════════════════════════════════════════════════════
+
+void setup() {
+    auto cfg = M5.config();
+    M5.begin(cfg);
+
+    M5.Display.setRotation(0);
+    M5.Display.setEpdMode(epd_quality);
+    M5.Display.fillScreen(TFT_WHITE);
+    M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
+    M5.Display.setTextSize(2);
+
+    Serial.begin(115200);
+    Serial.println("\n=== M5Paper E-Reader v2 ===");
+    Serial.printf("Heap: %d  PSRAM: %d\n", ESP.getFreeHeap(), ESP.getFreePsram());
+
+    initCache();
+    initThumbs();
+
+    if (!LittleFS.begin(true)) {
+        Serial.println("LittleFS: mount failed");
+    }
+
+    // Check if restoring from shutdown
+    RestoreData rd = getRestoreData();
+
+    if (rd.valid) {
+        clearNVSBook();
+
+        // Try instant offline restore from cached page JPEG
+        int jpegLen = 0;
+        uint8_t* jpegData = loadPageFromFS(&jpegLen);
+
+        if (jpegData) {
+            // Populate state from NVS — no WiFi or server needed
+            strlcpy(curBookId, rd.bookId, sizeof(curBookId));
+            strlcpy(curBookTitle, rd.bookTitle, sizeof(curBookTitle));
+            curPage = rd.curPage;
+            totalPages = rd.totalPages;
+
+            // Display cached page immediately
+            M5.Display.setEpdMode(epd_quality);
+            M5.Display.drawJpg(jpegData, jpegLen, 0, 0, SCREEN_W, SCREEN_H);
+            int batt = M5.Power.getBatteryLevel();
+            char battStr[8];
+            snprintf(battStr, sizeof(battStr), "%d%%", batt);
+            M5.Display.setTextSize(2);
+            M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
+            M5.Display.fillRect(0, 0, 60, 22, TFT_WHITE);
+            M5.Display.drawString(battStr, 4, 4);
+            M5.Display.display();
+
+            // Store in PSRAM cache for navigation (cacheStore takes ownership)
+            cacheStore(curPage, jpegData, jpegLen, curPage);
+
+            state = S_READING;
+            prefetchDone = false;
+            progressSynced = true;  // no need to sync what we just restored
+            serverCheckNeeded = true;  // check server for page drift
+            prefetchCenter = curPage;
+            startPrefetch();
+            if (prefetchTask) xTaskNotifyGive(prefetchTask);
+
+            lastActivity = millis();
+            lastInput = millis();
+            Serial.printf("Restored offline: %s page %d/%d\n", curBookTitle, curPage + 1, totalPages);
+            return;
+        }
+
+        // Cached JPEG missing — fall back to WiFi-based restore
+        showMessage("Waking up...");
+        if (!connectWiFi()) {
+            showMessage("WiFi Failed", "Retrying in 5s | Tap to retry");
+            state = S_ERROR;
+            errorMillis = millis();
+            lastActivity = millis();
+            return;
+        }
+
+        strlcpy(curBookId, rd.bookId, sizeof(curBookId));
+
+        HTTPClient http;
+        http.begin(serverBase() + "/api/books/" + curBookId);
+        http.setTimeout(30000);
+        int code = http.GET();
+        if (code == 200) {
+            String body = http.getString();
+            http.end();
+            StaticJsonDocument<512> doc;
+            deserializeJson(doc, body);
+            totalPages = doc["total_pages"] | 1;
+            curPage    = doc["current_page"] | 0;
+            strlcpy(curBookTitle, doc["title"] | "Unknown", sizeof(curBookTitle));
+
+            Serial.printf("Restoring: %s page %d/%d\n", curBookTitle, curPage + 1, totalPages);
+
+            cacheClear();
+            state = S_READING;
+            prefetchDone = false;
+            progressSynced = false;
+            showPage(curPage);
+            prefetchCenter = curPage;
+            startPrefetch();
+            if (prefetchTask) xTaskNotifyGive(prefetchTask);
+        } else {
+            http.end();
+            showMessage("Loading library...");
+            if (loadLibrary() && bookCount > 0) {
+                state = S_LIBRARY;
+                drawLibrary();
+            } else {
+                showMessage("Server unreachable", "Retrying in 5s | Tap to retry");
+                state = S_ERROR;
+                errorMillis = millis();
+            }
+        }
+
+        lastActivity = millis();
+        lastInput = millis();
+        return;
+    }
+
+    // Normal boot flow
+    showMessage("Connecting to WiFi...", WIFI_SSID);
+    if (!connectWiFi()) {
+        showMessage("WiFi Failed", "Retrying in 5s | Tap to retry");
+        state = S_ERROR;
+        errorMillis = millis();
+        return;
+    }
+
+    showMessage("Loading library...");
+    if (!loadLibrary()) {
+        showMessage("Server unreachable", "Retrying in 5s | Tap to retry");
+        state = S_ERROR;
+        errorMillis = millis();
+        return;
+    }
+
+    if (bookCount == 0) {
+        showMessage("No books found", "Add books to Jellyfin");
+        state = S_ERROR;
+        errorMillis = millis();
+        return;
+    }
+
+    lastActivity = millis();
+    state = S_LIBRARY;
+    drawLibrary();
+}
+
+void loop() {
+    M5.update();
+
+    if (state == S_BOOT) {
+        connectWiFi();
+        if (wifiConnected() && loadLibrary() && bookCount > 0) {
+            state = S_LIBRARY;
+            drawLibrary();
+        } else {
+            showMessage("Retrying...");
+            delay(3000);
+        }
+        return;
+    }
+
+    // Auto-retry after 5s in error state
+    if (state == S_ERROR && millis() - errorMillis > 5000) {
+        state = S_BOOT;
+        lastActivity = millis();
+    }
+
+    handleTouch();
+    handleButtons();
+
+    // Handle page drift detected by prefetch worker after offline restore
+    if (state == S_READING && pageChanged) {
+        pageChanged = false;
+        showPage(curPage);
+        prefetchCenter = curPage;
+        if (prefetchTask) xTaskNotifyGive(prefetchTask);
+    }
+
+    // Eager progress sync ~2s after last input (offloaded to prefetch worker)
+    if (state == S_READING && !progressSynced
+        && millis() - lastActivity > 2000) {
+        if (prefetchTask) {
+            syncPage = curPage;
+            syncNeeded = true;
+            progressSynced = true;
+            xTaskNotifyGive(prefetchTask);
+        } else {
+            syncProgress(curPage);
+            progressSynced = true;
+        }
+    }
+
+    // Light sleep: idle 10s AND (not reading OR both flags done OR force at 30s)
+    if (state != S_ERROR && millis() - lastActivity > IDLE_SLEEP_MS) {
+        if (state != S_READING || (prefetchDone && progressSynced)
+            || millis() - lastActivity > 30000) {
+            enterLightSleep();
+        }
+    }
+
+    delay(10);
+}
