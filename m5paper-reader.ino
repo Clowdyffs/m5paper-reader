@@ -320,6 +320,9 @@ char  curBookId[40]     = {};
 char  curBookTitle[128] = {};
 int   curPage    = 0;
 int   totalPages = 0;
+int   displayedPage = -1;   // page currently on screen (-1 = none, e.g. error screen)
+int   waitingPage   = -1;   // page that failed to load and the user still wants
+NetErr pageErr;             // why the last page load failed (main loop only)
 
 unsigned long lastInput   = 0;
 unsigned long lastActivity = 0;
@@ -781,9 +784,9 @@ uint8_t* httpGetToPsramLocked(const String& url, uint32_t timeoutMs, int* outLen
 
 // Download a page JPEG into a newly allocated PSRAM buffer.
 // Caller owns the buffer (must free or store in cache).
-uint8_t* fetchPageRaw(const char* bookId, int page, int* outLen) {
+uint8_t* fetchPageRaw(const char* bookId, int page, int* outLen, NetErr* err) {
     String url = bookUrl(bookId) + "/page/" + String(page) + "?quality=80";
-    return httpGetToPsram(url, 15000, outLen);
+    return httpGetToPsram(url, 15000, outLen, err);
 }
 
 // GET `url` and parse it as JSON into `doc` (optionally filtered).
@@ -927,7 +930,7 @@ void prefetchPass() {
 
         // Fetch
         int len = 0;
-        uint8_t* data = fetchPageRaw(bookId, pg, &len);
+        uint8_t* data = fetchPageRaw(bookId, pg, &len, nullptr);
         if (data) {
             cacheStoreIfGen(pg, data, len, center, gen);
             Serial.printf("[prefetch] cached page %d (%d KB)\n", pg, len / 1024);
@@ -1258,7 +1261,7 @@ bool openBook(int idx) {
         return false;
     }
     totalPages = meta.totalPages;
-    curPage    = max(0, meta.currentPage);
+    curPage    = constrain(meta.currentPage, 0, totalPages - 1);
 
     strlcpy(curBookId,    books[idx].id,    sizeof(curBookId));
     strlcpy(curBookTitle, books[idx].title,  sizeof(curBookTitle));
@@ -1280,6 +1283,8 @@ bool openBook(int idx) {
 // Enter reading state for curBookId/curPage. `synced` = server already has curPage.
 void beginReading(bool synced) {
     lastSyncedPage = synced ? curPage : -1;
+    displayedPage = -1;
+    waitingPage = -1;
     trustServerPage = false;
     state = S_READING;
     prefetchDone = false;
@@ -1309,6 +1314,30 @@ void drawPageJpg(const uint8_t* data, int len) {
     M5.Display.display();
 }
 
+// Small status text in the top-right corner (partial, fast refresh)
+void drawStatusBadge(const char* text) {
+    M5.Display.setEpdMode(epd_fastest);
+    M5.Display.fillRect(SCREEN_W - 150, 0, 150, 24, TFT_WHITE);
+    M5.Display.setTextSize(2);
+    M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
+    M5.Display.drawString(text, SCREEN_W - 145, 4);
+    M5.Display.display();
+}
+
+// A page failed to load: keep the old page with a "Load failed" badge, or
+// if nothing is on screen, show a full-screen error. Tap zones are
+// unchanged: left/right retry (see turnPage), middle goes to the library.
+void showPageLoadFailed(int page) {
+    waitingPage = page;
+    Serial.printf("Page %d/%d [LOAD FAILED] %s\n", page + 1, totalPages, pageErr.msg);
+    if (displayedPage >= 0) {
+        drawStatusBadge("Load failed");
+    } else {
+        showError("Couldn't load page", pageErr.msg,
+                  "Tap left/right to retry | middle for library");
+    }
+}
+
 bool showPage(int page) {
     if (page < 0 || page >= totalPages) return false;
 
@@ -1324,12 +1353,7 @@ bool showPage(int page) {
     } else {
         // Cache miss — show loading indicator in top-right, then fetch
         Serial.printf("Page %d/%d [FETCHING]\n", page + 1, totalPages);
-        M5.Display.setEpdMode(epd_fastest);
-        M5.Display.fillRect(SCREEN_W - 120, 0, 120, 24, TFT_WHITE);
-        M5.Display.setTextSize(2);
-        M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
-        M5.Display.drawString("Loading...", SCREEN_W - 115, 4);
-        M5.Display.display();
+        if (displayedPage >= 0) drawStatusBadge("Loading...");
 
         // Wait for any in-flight worker download (often this very page),
         // then re-check the cache before downloading it ourselves.
@@ -1338,16 +1362,22 @@ bool showPage(int page) {
             Serial.printf("Page %d/%d [CACHE HIT after wait]\n", page + 1, totalPages);
             fromCache = true;
         } else {
-            data = fetchPageRaw(curBookId, page, &len);
+            pageErr.msg[0] = '\0';
+            data = fetchPageRaw(curBookId, page, &len, &pageErr);
         }
         netUnlock();
-        if (!data) return false;
+        if (!data) {
+            showPageLoadFailed(page);
+            return false;
+        }
     }
 
     // Display FIRST — this is the priority
     drawPageJpg(data, len);
 
     curPage = page;
+    displayedPage = page;
+    waitingPage = -1;
 
     if (fromCache) {
         cacheRelease(data);
@@ -1369,12 +1399,14 @@ void applyDriftResult() {
     if (r.meta.title[0]) strlcpy(curBookTitle, r.meta.title, sizeof(curBookTitle));
     totalPages = r.meta.totalPages;
     int serverPage = r.meta.currentPage >= 0 ? r.meta.currentPage : curPage;
+    serverPage = constrain(serverPage, 0, totalPages - 1);
+    bool mustMove = curPage >= totalPages;   // book got shorter (re-rendered)
     if (serverPage == curPage) return;
 
     // Only follow the server if it had our position before shutdown (so a
     // difference means reading elsewhere) and the user hasn't turned a page
     // since restore. Otherwise our position wins: push it to the server.
-    if (!trustServerPage) {
+    if (!trustServerPage && !mustMove) {
         Serial.printf("Page drift ignored: local=%d server=%d, pushing local\n",
                       curPage, serverPage);
         progressSynced = false;
@@ -1389,6 +1421,14 @@ void applyDriftResult() {
 }
 
 void turnPage(int delta) {
+    // Nothing valid on screen (the current page failed to load): a page
+    // turn retries that page instead of skipping past it.
+    if (displayedPage != curPage) {
+        showPage(curPage);
+        kickPrefetch();
+        return;
+    }
+
     int target = curPage + delta;
     if (target < 0 || target >= totalPages) return;
 
@@ -1405,6 +1445,8 @@ void backToLibrary() {
     cacheClear();
 
     curBookId[0] = '\0';
+    displayedPage = -1;
+    waitingPage = -1;
     prefetchDone = true;
     progressSynced = true;
     state = S_LIBRARY;
@@ -1514,6 +1556,7 @@ void setup() {
             cacheStore(curPage, jpegData, jpegLen, curPage);
 
             beginReading(rd.synced);    // re-sync if the server never got this page
+            displayedPage = curPage;
             trustServerPage = rd.synced;
             serverCheckNeeded = true;   // check server for page drift
             startPrefetch();
@@ -1541,8 +1584,8 @@ void setup() {
         if (fetchBookMeta(curBookId, 30000, &meta, &err)) {
             totalPages = meta.totalPages;
             // Server's page only if it had ours before shutdown; else ours wins
-            curPage    = rd.synced ? max(0, meta.currentPage)
-                                   : constrain(rd.curPage, 0, totalPages - 1);
+            curPage    = constrain(rd.synced ? meta.currentPage : rd.curPage,
+                                   0, totalPages - 1);
             strlcpy(curBookTitle, meta.title[0] ? meta.title : "Unknown", sizeof(curBookTitle));
 
             Serial.printf("Restoring: %s page %d/%d\n", curBookTitle, curPage + 1, totalPages);
@@ -1622,6 +1665,12 @@ void loop() {
 
     // Apply the prefetch worker's drift check (after offline restore)
     applyDriftResult();
+
+    // A page that failed to load has since been prefetched: show it
+    if (state == S_READING && waitingPage >= 0 && cacheHas(waitingPage)) {
+        Serial.printf("Page %d arrived in cache, showing it\n", waitingPage + 1);
+        if (showPage(waitingPage)) kickPrefetch();
+    }
 
     // Eager progress sync ~2s after last input (offloaded to prefetch worker)
     if (state == S_READING && !progressSynced
