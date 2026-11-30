@@ -1,31 +1,60 @@
 # M5Paper Reader
 
-E-reader firmware for [M5Paper](https://docs.m5stack.com/en/core/m5paper) (ESP32, 540×960 e-ink, GT911 touch). Pairs with a self-hosted book server that renders pages to JPEG on demand.
+E-reader firmware for [M5Paper](https://docs.m5stack.com/en/core/m5paper) (ESP32, 540×960 e-ink, GT911 touch). Pairs with a self-hosted book server that renders pages to JPEG on demand (for example a small middleware in front of a Jellyfin book library).
 
 ## Features
 
 - PSRAM page cache with background prefetch (±3 pages)
+- Fast page turns (`epd_text` refresh) with a periodic full refresh to clear ghosting
 - Two-tier sleep: light sleep at 10s idle, full shutdown at 10min
 - Instant offline restore via LittleFS page cache + NVS metadata
 - Cover thumbnails in library view
-- Server progress sync (Jellyfin-style)
+- Loading indicator on page cache misses
+- Reading progress sync to the server
+- Error screens that show the actual reason (WiFi, HTTP status + server message, bad response), with retry backoff and light sleep between retries
 
 ## Hardware
 
-- M5Paper (ESP32-D0WDQ6-V3, 16MB flash, 8MB PSRAM)
+- M5Paper (ESP32-D0WDQ6-V3, 16MB flash, 8MB PSRAM chip; the original ESP32 maps 4MB of it, so `ESP.getFreePsram()` reports ~4.1MB)
 - GT911 capacitive touch
 - Three side buttons (GPIO 37/38/39)
 
+## Controls
+
+| Input | Library | Reading |
+|-------|---------|---------|
+| Tap left third | — | Previous page |
+| Tap right third | — | Next page |
+| Tap middle | — | Back to library |
+| Tap a book | Open it | — |
+| BtnA / BtnC | Previous / next screen | Previous / next page |
+| BtnB | — | Back to library |
+
+On an error screen, a tap retries immediately.
+
 ## Libraries
 
-- [M5Unified](https://github.com/m5stack/M5Unified) ≥ 0.2.5
-- [M5GFX](https://github.com/m5stack/M5GFX) ≥ 0.2.7
-- [ArduinoJson](https://arduinojson.org/) ≥ 7.0
+Tested with:
+
+- [M5Unified](https://github.com/m5stack/M5Unified) 0.2.13 (≥ 0.2.5 should work)
+- [M5GFX](https://github.com/m5stack/M5GFX) 0.2.19 (≥ 0.2.7 should work)
+- [ArduinoJson](https://arduinojson.org/) 7.4.3 (**≥ 7.0 required**)
+- M5Stack board package (`m5stack:esp32`) 3.2.5
 
 ## Build
 
-1. Install libraries above via Arduino Library Manager.
-2. Board: **M5Paper**. PSRAM: **Enabled**.
+1. Install the M5Stack board package and the libraries above via Arduino Board / Library Manager.
+2. Select board **M5Paper** with these settings:
+
+   | Setting | Value |
+   |---------|-------|
+   | PSRAM | **Enabled** |
+   | Flash Size | 16MB |
+   | Partition Scheme | **Default** (6.25MB app ×2, 3.4MB spiffs) |
+   | CPU Frequency | 240MHz |
+   | Flash Mode / Freq | QIO / 80MHz |
+
+   The partition scheme matters: the offline page cache lives in the spiffs/LittleFS partition, and changing the scheme moves (and effectively wipes) it.
 3. Copy config:
    ```sh
    cp config.h.example config.h
@@ -33,17 +62,31 @@ E-reader firmware for [M5Paper](https://docs.m5stack.com/en/core/m5paper) (ESP32
    Edit `config.h` with your WiFi credentials and server IP/port.
 4. Compile and flash.
 
+From the command line (FQBN matching the settings above):
+
+```sh
+FQBN="m5stack:esp32:m5stack_paper:PSRAM=enabled,FlashSize=16M,PartitionScheme=default"
+arduino-cli compile --fqbn "$FQBN" .
+arduino-cli upload  --fqbn "$FQBN" -p /dev/ttyACM0 .
+```
+
 ## Server API
 
 This firmware is a client only. You need a compatible server exposing:
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| `GET`  | `/api/books` | JSON list of books (`id`, `title`, `total_pages`, `current_page`) |
-| `GET`  | `/api/books/{id}` | Book metadata (`title`, `current_page`, `total_pages`) |
-| `GET`  | `/api/books/{id}/page/{n}?quality=80` | Rendered page JPEG (540×960) |
+| `GET`  | `/api/books` | `{"books": [...]}` with `id`, `title`, `author`, `current_page` per book |
+| `GET`  | `/api/books/{id}` | Book metadata: `total_pages` (required), `current_page`, `title`, `is_pdf` (optional) |
+| `GET`  | `/api/books/{id}/page/{n}?quality=80` | Rendered page JPEG (540×960), `n` is 0-based |
 | `GET`  | `/api/books/{id}/cover?w=80&h=110` | Cover thumbnail JPEG |
-| `POST` | `/api/books/{id}/progress?page=N` | Update reading progress |
+| `POST` | `/api/books/{id}/progress?page=N` | Update reading progress (any 2xx = accepted) |
+
+Notes:
+
+- Responses may use `Content-Length` or chunked transfer encoding. Bodies are capped at 2MB.
+- Error responses with a FastAPI-style JSON body (`{"detail": "..."}`) have their message shown on the device.
+- Books flagged `is_pdf` always use the slower, higher-quality e-ink refresh.
 
 The server is not part of this repo.
 
