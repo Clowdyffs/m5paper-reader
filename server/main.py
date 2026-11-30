@@ -306,10 +306,13 @@ async def get_page(
     book_id: str,
     page_num: int,
     quality: int = Query(default=85, ge=10, le=100),
+    fmt: str = Query(default="jpeg"),
 ):
     """
     Get a rendered page as a JPEG image.
     The image is 540x960 grayscale — ready to blit directly to the e-ink panel.
+    With fmt=g4, text pages come in the compact 16-gray format instead (see
+    BookRenderer.get_page_g4); other pages are still JPEG.
     """
     # Ensure book is prepared
     try:
@@ -321,8 +324,13 @@ async def get_page(
         book_path = await jf.download_book(book_id, cache)
         renderer.prepare_book(book_id, book_path)
 
+    media_type = "image/jpeg"
     try:
-        jpeg_bytes = renderer.get_page_image(book_id, page_num, quality)
+        body = renderer.get_page_g4(book_id, page_num) if fmt == "g4" else None
+        if body is not None:
+            media_type = "application/x-m5paper-g4"
+        else:
+            body = renderer.get_page_image(book_id, page_num, quality)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
@@ -330,8 +338,8 @@ async def get_page(
         raise HTTPException(status_code=500, detail=str(e))
 
     return Response(
-        content=jpeg_bytes,
-        media_type="image/jpeg",
+        content=body,
+        media_type=media_type,
         headers={
             "X-Total-Pages": str(renderer.get_page_count(book_id)),
             "X-Page-Num": str(page_num),

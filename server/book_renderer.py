@@ -9,8 +9,11 @@ import hashlib
 import io
 import json
 import logging
+import pickle
 import re
+import struct
 import textwrap
+import zlib
 from pathlib import Path
 from typing import Optional
 
@@ -540,6 +543,37 @@ class BookRenderer:
 
     # ── Public interface ──────────────────────────────────
 
+    # Parsed page layouts are saved next to the page images: parsing a book
+    # takes 10-60 s, loading the saved layout well under a second. Without it
+    # the first uncached page after a server restart stalls for the parse.
+    def _pages_path(self, cache_key: str) -> Path:
+        return self.cache_dir / cache_key / "pages.pickle"
+
+    def _save_pages(self, cache_key: str, pages: list) -> None:
+        path = self._pages_path(cache_key)
+        tmp = path.with_suffix(".tmp")
+        try:
+            tmp.write_bytes(pickle.dumps(pages, protocol=pickle.HIGHEST_PROTOCOL))
+            tmp.replace(path)
+        except Exception:
+            log.exception(f"Could not save page layout {path}")
+
+    def _epub_pages(self, info: dict) -> list:
+        """The book's page layouts: in memory, else saved, else parsed."""
+        if info["pages"] is None:
+            path = self._pages_path(info["cache_key"])
+            pages = None
+            if path.exists():
+                try:
+                    pages = pickle.loads(path.read_bytes())
+                except Exception:
+                    log.exception(f"Bad saved page layout {path}, re-parsing")
+            if pages is None or len(pages) != info["total_pages"]:
+                pages = self._process_epub(info["path"])
+                self._save_pages(info["cache_key"], pages)
+            info["pages"] = pages
+        return info["pages"]
+
     def prepare_book(self, book_id: str, book_path: Path) -> dict:
         """
         Parse and paginate a book. Returns metadata dict with total_pages.
@@ -575,6 +609,7 @@ class BookRenderer:
         else:
             # EPUB (or similar)
             pages = self._process_epub(book_path)
+            self._save_pages(cache_key, pages)
             total = len(pages)
             meta = {"total_pages": total, "is_pdf": False, "cache_key": cache_key}
             self._book_cache[book_id] = {
@@ -612,11 +647,7 @@ class BookRenderer:
         if info["is_pdf"]:
             img = self._render_pdf_page(info["path"], page_num)
         else:
-            pages = info["pages"]
-            if pages is None:
-                # Re-process (was loaded from metadata cache)
-                pages = self._process_epub(info["path"])
-                info["pages"] = pages
+            pages = self._epub_pages(info)
             img = self._render_page_image(pages[page_num], page_num, info["total_pages"])
 
         # Save to cache
@@ -631,6 +662,53 @@ class BookRenderer:
         cache_path.write_bytes(jpeg_bytes)
 
         return jpeg_bytes
+
+    def get_page_g4(self, book_id: str, page_num: int) -> Optional[bytes]:
+        """
+        Get a text page in the compact "g4" format: 16 gray levels (what the
+        e-ink panel shows), 4 bits per pixel, 2 pixels per byte with the left
+        pixel in the high nibble, rows top to bottom, zlib-compressed:
+
+            b"G4" | version 1 (u8) | 0 (u8) | width (u16 LE) | height (u16 LE) | zlib data
+
+        About 20 KB per page against ~100 KB for a JPEG, and lossless at the
+        panel's 16 levels. Returns None for pages that aren't plain text
+        (PDF and full-page images keep their dithered JPEG); callers fall
+        back to get_page_image(). Cached to disk next to the JPEGs.
+        """
+        info = self._book_cache.get(book_id)
+        if not info:
+            raise ValueError(f"Book {book_id} not prepared")
+        if page_num < 0 or page_num >= info["total_pages"]:
+            raise ValueError(f"Page {page_num} out of range (0-{info['total_pages']-1})")
+        if info["is_pdf"]:
+            return None
+
+        jpg_path = self._get_page_cache_path(info["cache_key"], page_num)
+        cache_path = jpg_path.with_suffix(".g4")
+        if cache_path.exists():
+            data = cache_path.read_bytes()
+            return data or None          # empty file = not a text page
+
+        pages = self._epub_pages(info)
+        instr = pages[page_num]
+        if len(instr) == 1 and instr[0].get("type") == "image":
+            cache_path.write_bytes(b"")
+            return None
+
+        img = self._render_page_image(instr, page_num, info["total_pages"])
+        if img.mode != "L":
+            img = img.convert("L")
+        w, h = img.size
+        px = img.point(lambda v: (v * 15 + 127) // 255).tobytes()
+        # Pack pairs of 4-bit values: every byte is < 16, so shifting the
+        # whole big-endian integer left by 4 moves each into its high nibble
+        n = len(px) // 2
+        packed = ((int.from_bytes(px[0::2], "big") << 4)
+                  | int.from_bytes(px[1::2], "big")).to_bytes(n, "big")
+        data = b"G4" + bytes([1, 0]) + struct.pack("<HH", w, h) + zlib.compress(packed, 9)
+        cache_path.write_bytes(data)
+        return data
 
     def get_page_count(self, book_id: str) -> int:
         info = self._book_cache.get(book_id)
