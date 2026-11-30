@@ -1,6 +1,6 @@
 # M5Paper Reader
 
-E-reader firmware for [M5Paper](https://docs.m5stack.com/en/core/m5paper) (ESP32, 540×960 e-ink, GT911 touch). Pairs with a self-hosted book server that renders pages to JPEG on demand (for example a small middleware in front of a Jellyfin book library).
+E-reader firmware for [M5Paper](https://docs.m5stack.com/en/core/m5paper) (ESP32, 540×960 e-ink, GT911 touch). Pairs with a self-hosted book server that renders pages to images on demand (for example a small middleware in front of a Jellyfin book library).
 
 ## Features
 
@@ -84,7 +84,7 @@ This firmware is a client only. You need a compatible server exposing:
 |--------|------|---------|
 | `GET`  | `/api/books` | `{"books": [...]}`, per book: `id`, `title`, `author`, `current_page`, and optionally `total_pages` (0 = unknown), `finished`, `last_read` / `added` (unix seconds), `published` (year) |
 | `GET`  | `/api/books/{id}` | Book metadata: `total_pages` (required), `current_page`, `title`, `is_pdf` (optional) |
-| `GET`  | `/api/books/{id}/page/{n}?quality=80` | Rendered page JPEG (540×960), `n` is 0-based |
+| `GET`  | `/api/books/{id}/page/{n}?quality=80&fmt=g4` | Rendered page (540×960), `n` is 0-based: g4 (below) or JPEG |
 | `GET`  | `/api/books/{id}/cover?w=152&h=190` | Cover thumbnail JPEG (fits within w×h) |
 | `POST` | `/api/books/{id}/progress?page=N` | Update reading progress (any 2xx = accepted) |
 
@@ -93,6 +93,8 @@ Notes:
 - Responses may use `Content-Length` or chunked transfer encoding. Bodies are capped at 2MB.
 - Error responses with a FastAPI-style JSON body (`{"detail": "..."}`) have their message shown on the device.
 - Books flagged `is_pdf` always use the slower, higher-quality e-ink refresh.
+- Pages may be JPEG or, preferably for text, "g4": the 8-byte header `G4`, `0x01`, `0x00`, width and height (u16 little-endian), then a zlib stream of 4-bit gray pixels (0 = black, 15 = white), two per byte with the left pixel in the high nibble, rows top to bottom. A text page is ~20 KB as g4 against ~100 KB as JPEG, which makes downloads several times faster. The device tells them apart by the header, so a server that ignores `fmt` and always sends JPEG works too.
+- Books the list reports with a `total_pages` open straight from the list's `current_page`; `/api/books/{id}` is then fetched in the background to confirm it.
 
 The server is not part of this repo.
 
