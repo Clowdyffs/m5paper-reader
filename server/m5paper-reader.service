@@ -1,0 +1,29 @@
+# Installed to /etc/systemd/system by deploy.sh when it changes.
+# Code: /opt/m5paper-reader (git checkout, venv/ inside it)
+# Data: /var/lib/m5paper-reader (cache/, progress/), the working directory
+# Secrets: /etc/m5paper-reader.env (see .env.example)
+[Unit]
+Description=M5Paper E-Reader Middleware
+After=network-online.target jellyfin.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=m5paper
+Group=m5paper
+EnvironmentFile=/etc/m5paper-reader.env
+StateDirectory=m5paper-reader
+WorkingDirectory=%S/m5paper-reader
+ExecStart=/opt/m5paper-reader/venv/bin/python -m uvicorn --app-dir /opt/m5paper-reader/server main:app --host 0.0.0.0 --port 8765
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=m5paper-reader
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
