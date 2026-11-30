@@ -111,6 +111,11 @@ struct BookMeta {
     int  totalPages;
 };
 
+// Reason a network operation failed, for showing on screen
+struct NetErr {
+    char msg[128] = "";
+};
+
 Thumbnail thumbs[32];
 
 void initThumbs() {
@@ -433,6 +438,49 @@ void showMessage(const char* line1, const char* line2 = nullptr) {
     M5.Display.display();
 }
 
+#define RETRY_HINT "Retrying in 5s | Tap to retry"
+
+// Error screen: title, the specific reason (word-wrapped), and a footer hint
+void showError(const char* title, const char* detail, const char* footer = RETRY_HINT) {
+    M5.Display.setEpdMode(epd_quality);
+    M5.Display.fillScreen(TFT_WHITE);
+    M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
+    M5.Display.setTextSize(3);
+    drawCentered(title, SCREEN_H / 2 - 90);
+
+    M5.Display.setTextSize(2);
+    if (detail && detail[0]) {
+        char lines[3][48];
+        int n = wordWrap(detail, SCREEN_W - 40, 3, lines);
+        for (int i = 0; i < n; i++) drawCentered(lines[i], SCREEN_H / 2 - 30 + i * 24);
+    }
+    if (footer) {
+        M5.Display.setTextColor(TFT_DARKGREY, TFT_WHITE);
+        drawCentered(footer, SCREEN_H / 2 + 70);
+    }
+    M5.Display.display();
+}
+
+void netErrSet(NetErr* e, const char* fmt, ...) {
+    if (!e) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(e->msg, sizeof(e->msg), fmt, ap);
+    va_end(ap);
+}
+
+void showWifiFailed() {
+    char why[96];
+    snprintf(why, sizeof(why), "Can't connect to WiFi \"%s\"", WIFI_SSID);
+    showError("WiFi Failed", why);
+}
+
+// After loadLibrary(): failed (reason in err) or succeeded with no books
+void showLibraryFailed(const NetErr& err) {
+    if (err.msg[0]) showError("Can't load library", err.msg);
+    else            showError("No books found", "Add books to your book server");
+}
+
 // ═══════════════════════════════════════════════════════════
 //  NETWORK
 // ═══════════════════════════════════════════════════════════
@@ -511,16 +559,45 @@ public:
     void flush() override {}
 };
 
+// Describe a non-200 response: status code plus the server's `detail`
+// message if the (small) body is FastAPI-style JSON. Logs the body.
+void describeHttpError(HTTPClient& http, int code, const String& url, NetErr* err) {
+    String body;
+    int size = http.getSize();
+    if (size >= 0 && size <= 4096) body = http.getString();
+    Serial.printf("HTTP %d from %s: %s\n", code, url.c_str(), body.c_str());
+    if (!err) return;
+
+    JsonDocument d;
+    if (body.length() && !deserializeJson(d, body) && d["detail"].is<const char*>()) {
+        netErrSet(err, "Server error %d: %s", code, d["detail"].as<const char*>());
+    } else {
+        netErrSet(err, "Server error %d", code);
+    }
+}
+
 // GET `url` into a newly allocated PSRAM buffer. Returns nullptr on any
-// failure. Caller owns the buffer (must free or store in cache).
-uint8_t* httpGetToPsram(const String& url, uint32_t timeoutMs, int* outLen) {
-    if (!ensureWiFi()) return nullptr;
+// failure (reason in `err` if given). Caller owns the buffer.
+uint8_t* httpGetToPsram(const String& url, uint32_t timeoutMs, int* outLen,
+                        NetErr* err = nullptr) {
+    if (!ensureWiFi()) {
+        netErrSet(err, "Can't connect to WiFi \"%s\"", WIFI_SSID);
+        return nullptr;
+    }
 
     HTTPClient http;
     http.begin(url);
     http.setTimeout(timeoutMs);
     int code = http.GET();
+    if (code < 0) {
+        String why = HTTPClient::errorToString(code);
+        Serial.printf("HTTP: %s for %s\n", why.c_str(), url.c_str());
+        netErrSet(err, "Can't reach server %s:%d (%s)", SERVER_HOST, SERVER_PORT, why.c_str());
+        http.end();
+        return nullptr;
+    }
     if (code != 200) {
+        describeHttpError(http, code, url, err);
         http.end();
         return nullptr;
     }
@@ -534,6 +611,10 @@ uint8_t* httpGetToPsram(const String& url, uint32_t timeoutMs, int* outLen) {
 
     if (written <= 0 || sink.failed || sink.len == 0
         || (size > 0 && (int)sink.len != size)) {
+        Serial.printf("HTTP: download failed for %s (got %u of %d bytes%s)\n",
+                      url.c_str(), (unsigned)sink.len, size, sink.failed ? ", out of memory" : "");
+        netErrSet(err, sink.failed ? "Out of memory downloading response"
+                                   : "Download interrupted");
         free(sink.buf);
         return nullptr;
     }
@@ -552,35 +633,38 @@ uint8_t* fetchPageRaw(const char* bookId, int page, int* outLen) {
 // GET `url` and parse it as JSON into `doc` (optionally filtered).
 // Returns false on HTTP or parse failure.
 bool httpGetJson(const String& url, uint32_t timeoutMs, JsonDocument& doc,
-                 const JsonDocument* filter = nullptr) {
+                 const JsonDocument* filter = nullptr, NetErr* err = nullptr) {
     int len = 0;
-    uint8_t* body = httpGetToPsram(url, timeoutMs, &len);
+    uint8_t* body = httpGetToPsram(url, timeoutMs, &len, err);
     if (!body) return false;
 
-    DeserializationError err = filter
+    DeserializationError jerr = filter
         ? deserializeJson(doc, (const char*)body, len, DeserializationOption::Filter(*filter))
         : deserializeJson(doc, (const char*)body, len);
     free(body);
 
-    if (err) {
-        Serial.printf("JSON: %s parsing %s\n", err.c_str(), url.c_str());
+    if (jerr) {
+        Serial.printf("JSON: %s parsing %s\n", jerr.c_str(), url.c_str());
+        netErrSet(err, "Bad response from server (JSON %s)", jerr.c_str());
         return false;
     }
     return true;
 }
 
 // Fetch /api/books/{id}. Fails if the response is unusable (no total_pages).
-bool fetchBookMeta(const char* bookId, uint32_t timeoutMs, BookMeta* m) {
+bool fetchBookMeta(const char* bookId, uint32_t timeoutMs, BookMeta* m,
+                   NetErr* err = nullptr) {
     JsonDocument filter;
     filter["title"] = true;
     filter["current_page"] = true;
     filter["total_pages"] = true;
 
     JsonDocument doc(&spiRamAllocator);
-    if (!httpGetJson(bookUrl(bookId), timeoutMs, doc, &filter)) return false;
+    if (!httpGetJson(bookUrl(bookId), timeoutMs, doc, &filter, err)) return false;
 
     if (!doc["total_pages"].is<int>() || doc["total_pages"].as<int>() < 1) {
         Serial.println("JSON: book metadata missing total_pages");
+        netErrSet(err, "Bad response from server (no total_pages)");
         return false;
     }
     m->totalPages  = doc["total_pages"].as<int>();
@@ -856,7 +940,7 @@ void enterLightSleep() {
 //  LIBRARY
 // ═══════════════════════════════════════════════════════════
 
-bool loadLibrary() {
+bool loadLibrary(NetErr* err = nullptr) {
     clearThumbs();
     // Keep only the fields we use, so extra server fields can't blow the budget
     JsonDocument filter;
@@ -867,7 +951,7 @@ bool loadLibrary() {
     f["current_page"] = true;
 
     JsonDocument doc(&spiRamAllocator);
-    if (!httpGetJson(serverBase() + "/api/books", 15000, doc, &filter)) return false;
+    if (!httpGetJson(serverBase() + "/api/books", 15000, doc, &filter, err)) return false;
 
     bookCount = 0;
     for (JsonObject b : doc["books"].as<JsonArray>()) {
@@ -982,16 +1066,19 @@ bool openBook(int idx) {
 
     if (!ensureWiFi()) {
         curBookId[0] = '\0';
-        showMessage("No WiFi", "Retrying in 5s | Tap to retry");
+        NetErr err;
+        netErrSet(&err, "Can't connect to WiFi \"%s\"", WIFI_SSID);
+        showError("No WiFi", err.msg);
         state = S_ERROR;
         errorMillis = millis();
         return false;
     }
 
     BookMeta meta;
-    if (!fetchBookMeta(books[idx].id, 30000, &meta)) {
+    NetErr err;
+    if (!fetchBookMeta(books[idx].id, 30000, &meta, &err)) {
         curBookId[0] = '\0';
-        showMessage("Failed to open", "Retrying in 5s | Tap to retry");
+        showError("Failed to open", err.msg);
         state = S_ERROR;
         errorMillis = millis();
         return false;
@@ -1222,7 +1309,7 @@ void setup() {
         // Cached JPEG missing — fall back to WiFi-based restore
         showMessage("Waking up...");
         if (!connectWiFi()) {
-            showMessage("WiFi Failed", "Retrying in 5s | Tap to retry");
+            showWifiFailed();
             state = S_ERROR;
             errorMillis = millis();
             lastActivity = millis();
@@ -1232,7 +1319,8 @@ void setup() {
         strlcpy(curBookId, rd.bookId, sizeof(curBookId));
 
         BookMeta meta;
-        if (fetchBookMeta(curBookId, 30000, &meta)) {
+        NetErr err;
+        if (fetchBookMeta(curBookId, 30000, &meta, &err)) {
             totalPages = meta.totalPages;
             curPage    = max(0, meta.currentPage);
             strlcpy(curBookTitle, meta.title[0] ? meta.title : "Unknown", sizeof(curBookTitle));
@@ -1244,12 +1332,13 @@ void setup() {
             showPage(curPage);
             startPrefetch();
         } else {
+            Serial.printf("Restore failed: %s\n", err.msg);
             showMessage("Loading library...");
-            if (loadLibrary() && bookCount > 0) {
+            if (loadLibrary(&err) && bookCount > 0) {
                 state = S_LIBRARY;
                 drawLibrary();
             } else {
-                showMessage("Server unreachable", "Retrying in 5s | Tap to retry");
+                showLibraryFailed(err);
                 state = S_ERROR;
                 errorMillis = millis();
             }
@@ -1263,22 +1352,16 @@ void setup() {
     // Normal boot flow
     showMessage("Connecting to WiFi...", WIFI_SSID);
     if (!connectWiFi()) {
-        showMessage("WiFi Failed", "Retrying in 5s | Tap to retry");
+        showWifiFailed();
         state = S_ERROR;
         errorMillis = millis();
         return;
     }
 
     showMessage("Loading library...");
-    if (!loadLibrary()) {
-        showMessage("Server unreachable", "Retrying in 5s | Tap to retry");
-        state = S_ERROR;
-        errorMillis = millis();
-        return;
-    }
-
-    if (bookCount == 0) {
-        showMessage("No books found", "Add books to Jellyfin");
+    NetErr err;
+    if (!loadLibrary(&err) || bookCount == 0) {
+        showLibraryFailed(err);
         state = S_ERROR;
         errorMillis = millis();
         return;
@@ -1293,14 +1376,18 @@ void loop() {
     M5.update();
 
     if (state == S_BOOT) {
-        connectWiFi();
-        if (wifiConnected() && loadLibrary() && bookCount > 0) {
+        NetErr err;
+        if (!connectWiFi()) {
+            netErrSet(&err, "Can't connect to WiFi \"%s\"", WIFI_SSID);
+        } else if (loadLibrary(&err) && bookCount > 0) {
             state = S_LIBRARY;
             drawLibrary();
-        } else {
-            showMessage("Retrying...");
-            delay(3000);
+            return;
+        } else if (!err.msg[0]) {
+            netErrSet(&err, "Server returned no books");
         }
+        showError("Retrying...", err.msg, nullptr);
+        delay(3000);
         return;
     }
 
