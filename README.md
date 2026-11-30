@@ -1,6 +1,6 @@
 # M5Paper Reader
 
-E-reader firmware for [M5Paper](https://docs.m5stack.com/en/core/m5paper) (ESP32, 540×960 e-ink, GT911 touch). Pairs with a self-hosted book server that renders pages to images on demand (for example a small middleware in front of a Jellyfin book library).
+E-reader firmware for [M5Paper](https://docs.m5stack.com/en/core/m5paper) (ESP32, 540×960 e-ink, GT911 touch). Pairs with a self-hosted book server that renders pages to images on demand: [`server/`](server/) is a small middleware in front of a Jellyfin book library.
 
 ## Features
 
@@ -78,7 +78,7 @@ arduino-cli upload  --fqbn "$FQBN" -p /dev/ttyACM0 .
 
 ## Server API
 
-This firmware is a client only. You need a compatible server exposing:
+The firmware needs a server exposing:
 
 | Method | Path | Purpose |
 |--------|------|---------|
@@ -96,7 +96,7 @@ Notes:
 - Pages may be JPEG or, preferably for text, "g4": the 8-byte header `G4`, `0x01`, `0x00`, width and height (u16 little-endian), then a zlib stream of 4-bit gray pixels (0 = black, 15 = white), two per byte with the left pixel in the high nibble, rows top to bottom. A text page is ~20 KB as g4 against ~100 KB as JPEG, which makes downloads several times faster. The device tells them apart by the header, so a server that ignores `fmt` and always sends JPEG works too.
 - Books the list reports with a `total_pages` open straight from the list's `current_page`; `/api/books/{id}` is then fetched in the background to confirm it.
 
-The server is not part of this repo.
+The server in [`server/`](server/README.md) implements this API on top of Jellyfin. Any other server that does works too.
 
 ## Development
 

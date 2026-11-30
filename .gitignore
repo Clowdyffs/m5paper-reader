@@ -17,3 +17,12 @@ build/
 
 # Local secrets
 config.h
+
+# Book server (server/)
+__pycache__/
+*.pyc
+/venv/
+server/.env
+server/deploy.local
+server/cache/
+server/progress/

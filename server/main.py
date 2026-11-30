@@ -5,7 +5,8 @@ REST API that bridges Jellyfin's book library to the M5Paper e-ink display.
 Books are fetched from Jellyfin, rendered as grayscale page images, and served
 over a simple HTTP API that the ESP32 can consume.
 
-Run:  python main.py
+Run:  uvicorn --app-dir /path/to/server main:app --port 8765
+      from the directory that should hold cache/ and progress/
 Docs: http://localhost:8765/docs
 """
 
@@ -49,7 +50,7 @@ async def lifespan(app: FastAPI):
         log.error(
             "JELLYFIN_API_KEY is empty! "
             "Create an API key in Jellyfin Dashboard → API Keys, "
-            "then set it in config.py"
+            "then set JELLYFIN_API_KEY in the environment (see .env.example)"
         )
 
     jf = JellyfinClient()
