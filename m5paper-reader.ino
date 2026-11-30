@@ -1786,7 +1786,6 @@ void libToast(const char* text) {
     M5.Display.setTextDatum(middle_center);
     M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
     M5.Display.drawString(text, SCREEN_W / 2, cy + 1);
-    resetFont();
     M5.Display.display();
 }
 
@@ -1835,7 +1834,6 @@ void drawLibrary() {
         }
     }
     drawLibFooter();
-    resetFont();
     M5.Display.display();
     libDrawnSig = visibleSignature();
 }
@@ -1898,7 +1896,6 @@ void drawMenu() {
         M5.Display.setTextDatum(middle_center);
         M5.Display.drawString(FILTER_NAMES[i], x + segW / 2, MENU_SEG_Y + MENU_SEG_H / 2 + 1);
     }
-    resetFont();
     M5.Display.display();
 }
 
@@ -2039,7 +2036,6 @@ void onCover(CoverMsg& c) {
                 resetFont();
                 M5.Display.setEpdMode(epd_quality);
                 drawCellCover(s, bi);
-                resetFont();
                 M5.Display.display();
                 break;
             }
@@ -2458,7 +2454,6 @@ void setup() {
 
     Serial.begin(115200);
     Serial.println("\n=== M5Paper E-Reader v2 ===");
-
     Serial.printf("Heap: %d  PSRAM: %d\n", ESP.getFreeHeap(), ESP.getFreePsram());
 
     initCache();
@@ -2605,14 +2600,12 @@ void loop() {
     handleButtons();
 
     // Waiting for a retry: sleep until it's due (or the user taps)
-#ifdef DEBUG_SERIAL_CMDS
-    if (false) {
-#else
+#ifndef DEBUG_SERIAL_CMDS
     if (state == S_ERROR && millis() - lastInput > 2000) {
-#endif
         enterErrorSleep();
         return;
     }
+#endif
 
     // Apply the prefetch worker's drift check (after offline restore)
     applyDriftResult();
