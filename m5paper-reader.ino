@@ -46,6 +46,7 @@ const int   SERVER_PORT = CFG_SERVER_PORT;
 #define PREFETCH_AHEAD  3       // cache N pages forward
 #define PREFETCH_BEHIND 2       // cache N pages backward
 #define CACHE_SLOTS     8       // total PSRAM cache slots
+#define FULL_REFRESH_EVERY 10   // page turns between full (quality) e-ink refreshes
 
 // Library list layout
 #define LIB_START_Y     70      // first row, below the header
@@ -119,6 +120,7 @@ struct BookMeta {
     char title[128];
     int  currentPage;   // -1 if the server didn't report one
     int  totalPages;
+    bool isPdf;         // image-heavy: always use the quality refresh
 };
 
 // Drift-check result handed from the prefetch worker to the main loop
@@ -322,6 +324,8 @@ int   curPage    = 0;
 int   totalPages = 0;
 int   displayedPage = -1;   // page currently on screen (-1 = none, e.g. error screen)
 int   waitingPage   = -1;   // page that failed to load and the user still wants
+bool  curBookIsPdf  = false;
+int   turnsSinceFullRefresh = FULL_REFRESH_EVERY;   // first page is always a full refresh
 NetErr pageErr;             // why the last page load failed (main loop only)
 
 unsigned long lastInput   = 0;
@@ -856,6 +860,7 @@ bool fetchBookMeta(const char* bookId, uint32_t timeoutMs, BookMeta* m,
     filter["title"] = true;
     filter["current_page"] = true;
     filter["total_pages"] = true;
+    filter["is_pdf"] = true;
 
     JsonDocument doc(&spiRamAllocator);
     if (!httpGetJson(bookUrl(bookId), timeoutMs, doc, &filter, err)) return false;
@@ -868,6 +873,7 @@ bool fetchBookMeta(const char* bookId, uint32_t timeoutMs, BookMeta* m,
     m->totalPages  = doc["total_pages"].as<int>();
     m->currentPage = doc["current_page"].is<int>() ? doc["current_page"].as<int>() : -1;
     strlcpy(m->title, doc["title"] | "", sizeof(m->title));
+    m->isPdf = doc["is_pdf"] | false;
     return true;
 }
 
@@ -1337,6 +1343,7 @@ bool openBook(int idx) {
         return false;
     }
     totalPages = meta.totalPages;
+    curBookIsPdf = meta.isPdf;
     curPage    = constrain(meta.currentPage, 0, totalPages - 1);
 
     strlcpy(curBookId,    books[idx].id,    sizeof(curBookId));
@@ -1358,6 +1365,7 @@ bool openBook(int idx) {
 
 // Enter reading state for curBookId/curPage. `synced` = server already has curPage.
 void beginReading(bool synced) {
+    requestFullRefresh();
     lastSyncedPage = synced ? curPage : -1;
     displayedPage = -1;
     waitingPage = -1;
@@ -1373,9 +1381,19 @@ void kickPrefetch() {
     if (prefetchTask) xTaskNotifyGive(prefetchTask);
 }
 
+// E-ink refresh policy for pages: text mode (fast, little flashing) for
+// normal page turns, with a full quality refresh every FULL_REFRESH_EVERY
+// turns to clear ghosting, on book open/restore, and always for PDFs.
+void requestFullRefresh() {
+    turnsSinceFullRefresh = FULL_REFRESH_EVERY;
+}
+
 // Draw a full-screen page JPEG plus the battery overlay
 void drawPageJpg(const uint8_t* data, int len) {
-    M5.Display.setEpdMode(epd_quality);
+    bool full = curBookIsPdf || turnsSinceFullRefresh >= FULL_REFRESH_EVERY;
+    if (full) turnsSinceFullRefresh = 0;
+    else      turnsSinceFullRefresh++;
+    M5.Display.setEpdMode(full ? epd_quality : epd_text);
     M5.Display.drawJpg(data, len, 0, 0, SCREEN_W, SCREEN_H);
 
     // Battery percentage overlay (top-left)
@@ -1474,6 +1492,7 @@ void applyDriftResult() {
 
     if (r.meta.title[0]) strlcpy(curBookTitle, r.meta.title, sizeof(curBookTitle));
     totalPages = r.meta.totalPages;
+    curBookIsPdf = r.meta.isPdf;
     int serverPage = r.meta.currentPage >= 0 ? r.meta.currentPage : curPage;
     serverPage = constrain(serverPage, 0, totalPages - 1);
     bool mustMove = curPage >= totalPages;   // book got shorter (re-rendered)
@@ -1492,6 +1511,7 @@ void applyDriftResult() {
     Serial.printf("Page drift: local=%d server=%d\n", curPage, serverPage);
     curPage = serverPage;
     cacheClear();
+    requestFullRefresh();       // jumping elsewhere in the book
     showPage(curPage);
     kickPrefetch();
 }
@@ -1626,6 +1646,7 @@ void setup() {
             totalPages = rd.totalPages;
 
             // Display cached page immediately
+            requestFullRefresh();
             drawPageJpg(jpegData, jpegLen);
 
             // Store in PSRAM cache for navigation (cacheStore takes ownership)
@@ -1656,6 +1677,7 @@ void setup() {
         NetErr err;
         if (fetchBookMeta(curBookId, 30000, &meta, &err)) {
             totalPages = meta.totalPages;
+            curBookIsPdf = meta.isPdf;
             // Server's page only if it had ours before shutdown; else ours wins
             curPage    = constrain(rd.synced ? meta.currentPage : rd.curPage,
                                    0, totalPages - 1);
