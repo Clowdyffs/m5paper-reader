@@ -3,14 +3,17 @@
  *
  * Features:
  *   - PSRAM page cache with background prefetch (±3 pages)
+ *   - Fast page turns (epd_text) with periodic full refresh
  *   - Two-tier sleep: light sleep at 10s, true shutdown at 10min
  *   - Instant offline restore via LittleFS page cache + NVS metadata
  *   - Cover thumbnails in library view
  *   - Loading indicator on page cache misses
- *   - Jellyfin progress sync
+ *   - Reading progress sync to the book server
+ *   - Specific error messages, retry backoff with sleep between retries
  *
- * Libraries: M5Unified (>= 0.2.5), M5GFX (>= 0.2.7), ArduinoJson
- * Board:     M5Paper, PSRAM: Enabled
+ * Libraries: M5Unified (>= 0.2.5), M5GFX (>= 0.2.7), ArduinoJson (>= 7)
+ * Board:     M5Paper, PSRAM: Enabled, Partition Scheme: Default (16MB)
+ *            (see README for full board settings)
  */
 
 #include <M5Unified.h>
