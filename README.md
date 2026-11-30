@@ -20,7 +20,7 @@ E-reader firmware for [M5Paper](https://docs.m5stack.com/en/core/m5paper) (ESP32
 
 - [M5Unified](https://github.com/m5stack/M5Unified) ≥ 0.2.5
 - [M5GFX](https://github.com/m5stack/M5GFX) ≥ 0.2.7
-- [ArduinoJson](https://arduinojson.org/)
+- [ArduinoJson](https://arduinojson.org/) ≥ 7.0
 
 ## Build
 

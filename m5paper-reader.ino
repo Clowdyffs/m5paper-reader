@@ -104,6 +104,13 @@ struct RestoreData {
     bool valid;
 };
 
+// Book metadata from GET /api/books/{id}
+struct BookMeta {
+    char title[128];
+    int  currentPage;   // -1 if the server didn't report one
+    int  totalPages;
+};
+
 Thumbnail thumbs[32];
 
 void initThumbs() {
@@ -316,6 +323,38 @@ String serverBase() {
     return "http://" + String(SERVER_HOST) + ":" + String(SERVER_PORT);
 }
 
+// Percent-encode everything except RFC 3986 unreserved characters
+String urlEncode(const char* s) {
+    static const char hex[] = "0123456789ABCDEF";
+    String out;
+    for (; *s; s++) {
+        uint8_t c = (uint8_t)*s;
+        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            out += (char)c;
+        } else {
+            out += '%';
+            out += hex[c >> 4];
+            out += hex[c & 0x0F];
+        }
+    }
+    return out;
+}
+
+// Base URL for one book's API endpoints
+String bookUrl(const char* bookId) {
+    return serverBase() + "/api/books/" + urlEncode(bookId);
+}
+
+// ArduinoJson allocator that keeps documents in PSRAM
+struct SpiRamAllocator : ArduinoJson::Allocator {
+    void* allocate(size_t n) override { return heap_caps_malloc(n, MALLOC_CAP_SPIRAM); }
+    void deallocate(void* p) override { heap_caps_free(p); }
+    void* reallocate(void* p, size_t n) override {
+        return heap_caps_realloc(p, n, MALLOC_CAP_SPIRAM);
+    }
+};
+SpiRamAllocator spiRamAllocator;
+
 bool debounce() {
     if (millis() - lastInput < DEBOUNCE_MS) return false;
     lastInput = millis();
@@ -506,9 +545,48 @@ uint8_t* httpGetToPsram(const String& url, uint32_t timeoutMs, int* outLen) {
 // Download a page JPEG into a newly allocated PSRAM buffer.
 // Caller owns the buffer (must free or store in cache).
 uint8_t* fetchPageRaw(const char* bookId, int page, int* outLen) {
-    String url = serverBase() + "/api/books/" + bookId
-               + "/page/" + String(page) + "?quality=80";
+    String url = bookUrl(bookId) + "/page/" + String(page) + "?quality=80";
     return httpGetToPsram(url, 15000, outLen);
+}
+
+// GET `url` and parse it as JSON into `doc` (optionally filtered).
+// Returns false on HTTP or parse failure.
+bool httpGetJson(const String& url, uint32_t timeoutMs, JsonDocument& doc,
+                 const JsonDocument* filter = nullptr) {
+    int len = 0;
+    uint8_t* body = httpGetToPsram(url, timeoutMs, &len);
+    if (!body) return false;
+
+    DeserializationError err = filter
+        ? deserializeJson(doc, (const char*)body, len, DeserializationOption::Filter(*filter))
+        : deserializeJson(doc, (const char*)body, len);
+    free(body);
+
+    if (err) {
+        Serial.printf("JSON: %s parsing %s\n", err.c_str(), url.c_str());
+        return false;
+    }
+    return true;
+}
+
+// Fetch /api/books/{id}. Fails if the response is unusable (no total_pages).
+bool fetchBookMeta(const char* bookId, uint32_t timeoutMs, BookMeta* m) {
+    JsonDocument filter;
+    filter["title"] = true;
+    filter["current_page"] = true;
+    filter["total_pages"] = true;
+
+    JsonDocument doc(&spiRamAllocator);
+    if (!httpGetJson(bookUrl(bookId), timeoutMs, doc, &filter)) return false;
+
+    if (!doc["total_pages"].is<int>() || doc["total_pages"].as<int>() < 1) {
+        Serial.println("JSON: book metadata missing total_pages");
+        return false;
+    }
+    m->totalPages  = doc["total_pages"].as<int>();
+    m->currentPage = doc["current_page"].is<int>() ? doc["current_page"].as<int>() : -1;
+    strlcpy(m->title, doc["title"] | "", sizeof(m->title));
+    return true;
 }
 
 void syncProgress(int page) {
@@ -516,8 +594,7 @@ void syncProgress(int page) {
     if (state == S_ERROR || state == S_BOOT) return;
     if (!ensureWiFi()) return;
     HTTPClient http;
-    http.begin(serverBase() + "/api/books/" + curBookId
-             + "/progress?page=" + String(page));
+    http.begin(bookUrl(curBookId) + "/progress?page=" + String(page));
     http.setTimeout(5000);
     http.POST("");
     http.end();
@@ -528,8 +605,7 @@ void fetchThumb(int idx) {
     if (thumbs[idx].tried) return;
     thumbs[idx].tried = true;
 
-    String url = serverBase() + "/api/books/" + books[idx].id
-               + "/cover?w=80&h=110";
+    String url = bookUrl(books[idx].id) + "/cover?w=80&h=110";
 
     int size = 0;
     uint8_t* buf = httpGetToPsram(url, 10000, &size);
@@ -552,32 +628,20 @@ void prefetchWorker(void* param) {
         // Check server for page drift after offline restore
         if (serverCheckNeeded && prefetchRunning) {
             serverCheckNeeded = false;
-            if (ensureWiFi()) {
-                HTTPClient http;
-                http.begin(serverBase() + "/api/books/" + curBookId);
-                http.setTimeout(15000);
-                int code = http.GET();
-                if (code == 200) {
-                    String body = http.getString();
-                    http.end();
-                    StaticJsonDocument<512> doc;
-                    deserializeJson(doc, body);
-                    int serverPage  = doc["current_page"] | curPage;
-                    int serverTotal = doc["total_pages"]   | totalPages;
-                    const char* serverTitle = doc["title"] | curBookTitle;
-                    strlcpy(curBookTitle, serverTitle, sizeof(curBookTitle));
-                    totalPages = serverTotal;
-                    if (serverPage != curPage) {
-                        Serial.printf("[prefetch] page drift: local=%d server=%d\n", curPage, serverPage);
-                        curPage = serverPage;
-                        prefetchCenter = curPage;
-                        cacheClear();
-                        pageChanged = true;
-                    }
-                } else {
-                    http.end();
-                    Serial.println("[prefetch] server check failed, using local state");
+            BookMeta meta;
+            if (fetchBookMeta(curBookId, 15000, &meta)) {
+                int serverPage = meta.currentPage >= 0 ? meta.currentPage : curPage;
+                if (meta.title[0]) strlcpy(curBookTitle, meta.title, sizeof(curBookTitle));
+                totalPages = meta.totalPages;
+                if (serverPage != curPage) {
+                    Serial.printf("[prefetch] page drift: local=%d server=%d\n", curPage, serverPage);
+                    curPage = serverPage;
+                    prefetchCenter = curPage;
+                    cacheClear();
+                    pageChanged = true;
                 }
+            } else {
+                Serial.println("[prefetch] server check failed, using local state");
             }
         }
 
@@ -794,22 +858,21 @@ void enterLightSleep() {
 
 bool loadLibrary() {
     clearThumbs();
-    if (!ensureWiFi()) return false;
-    HTTPClient http;
-    http.begin(serverBase() + "/api/books");
-    http.setTimeout(15000);
-    int code = http.GET();
-    if (code != 200) { http.end(); return false; }
+    // Keep only the fields we use, so extra server fields can't blow the budget
+    JsonDocument filter;
+    JsonObject f = filter["books"].add<JsonObject>();
+    f["id"] = true;
+    f["title"] = true;
+    f["author"] = true;
+    f["current_page"] = true;
 
-    String body = http.getString();
-    http.end();
-
-    DynamicJsonDocument doc(16384);
-    if (deserializeJson(doc, body)) return false;
+    JsonDocument doc(&spiRamAllocator);
+    if (!httpGetJson(serverBase() + "/api/books", 15000, doc, &filter)) return false;
 
     bookCount = 0;
     for (JsonObject b : doc["books"].as<JsonArray>()) {
         if (bookCount >= 32) break;
+        if (!b["id"].is<const char*>()) continue;   // can't open a book without an id
         strlcpy(books[bookCount].id,     b["id"]     | "", sizeof(books[0].id));
         strlcpy(books[bookCount].title,  b["title"]  | "Untitled", sizeof(books[0].title));
         strlcpy(books[bookCount].author, b["author"] | "Unknown",  sizeof(books[0].author));
@@ -925,26 +988,16 @@ bool openBook(int idx) {
         return false;
     }
 
-    HTTPClient http;
-    http.begin(serverBase() + "/api/books/" + books[idx].id);
-    http.setTimeout(30000);
-    int code = http.GET();
-    if (code != 200) {
-        http.end();
+    BookMeta meta;
+    if (!fetchBookMeta(books[idx].id, 30000, &meta)) {
         curBookId[0] = '\0';
         showMessage("Failed to open", "Retrying in 5s | Tap to retry");
         state = S_ERROR;
         errorMillis = millis();
         return false;
     }
-
-    String body = http.getString();
-    http.end();
-
-    StaticJsonDocument<512> doc;
-    deserializeJson(doc, body);
-    totalPages = doc["total_pages"] | 1;
-    curPage    = doc["current_page"] | 0;
+    totalPages = meta.totalPages;
+    curPage    = max(0, meta.currentPage);
 
     strlcpy(curBookId,    books[idx].id,    sizeof(curBookId));
     strlcpy(curBookTitle, books[idx].title,  sizeof(curBookTitle));
@@ -1178,18 +1231,11 @@ void setup() {
 
         strlcpy(curBookId, rd.bookId, sizeof(curBookId));
 
-        HTTPClient http;
-        http.begin(serverBase() + "/api/books/" + curBookId);
-        http.setTimeout(30000);
-        int code = http.GET();
-        if (code == 200) {
-            String body = http.getString();
-            http.end();
-            StaticJsonDocument<512> doc;
-            deserializeJson(doc, body);
-            totalPages = doc["total_pages"] | 1;
-            curPage    = doc["current_page"] | 0;
-            strlcpy(curBookTitle, doc["title"] | "Unknown", sizeof(curBookTitle));
+        BookMeta meta;
+        if (fetchBookMeta(curBookId, 30000, &meta)) {
+            totalPages = meta.totalPages;
+            curPage    = max(0, meta.currentPage);
+            strlcpy(curBookTitle, meta.title[0] ? meta.title : "Unknown", sizeof(curBookTitle));
 
             Serial.printf("Restoring: %s page %d/%d\n", curBookTitle, curPage + 1, totalPages);
 
@@ -1198,7 +1244,6 @@ void setup() {
             showPage(curPage);
             startPrefetch();
         } else {
-            http.end();
             showMessage("Loading library...");
             if (loadLibrary() && bookCount > 0) {
                 state = S_LIBRARY;
