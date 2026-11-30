@@ -47,6 +47,11 @@ const int   SERVER_PORT = CFG_SERVER_PORT;
 #define PREFETCH_BEHIND 2       // cache N pages backward
 #define CACHE_SLOTS     8       // total PSRAM cache slots
 
+// Library list layout
+#define LIB_START_Y     70      // first row, below the header
+#define LIB_ITEM_H      130     // row height
+#define LIB_VISIBLE     ((SCREEN_H - LIB_START_Y - 20) / LIB_ITEM_H)
+
 // Touch interrupt pin (GT911 INT on M5Paper)
 #define TOUCH_INT_PIN   36
 // Button GPIOs
@@ -632,13 +637,16 @@ void prefetchWorker(void* param) {
     vTaskDelete(NULL);
 }
 
+// Start (or keep) the prefetch worker, centered on curPage, and wake it
 void startPrefetch() {
+    prefetchCenter = curPage;
     prefetchRunning = true;
     if (prefetchTask == NULL) {
         xTaskCreatePinnedToCore(
             prefetchWorker, "prefetch", 8192, NULL, 1, &prefetchTask, 0
         );
     }
+    if (prefetchTask) xTaskNotifyGive(prefetchTask);
 }
 
 void stopPrefetch() {
@@ -674,22 +682,13 @@ void handleWakeInput() {
     // Check which button is still LOW (was pressed to wake)
     if (digitalRead(BTN_A_PIN) == LOW) {
         Serial.println("Wake: BtnA");
-        if (state == S_READING) turnPage(-1);
-        else if (state == S_LIBRARY && libScroll > 0) {
-            int vis = (SCREEN_H - 70 - 20) / 130;
-            libScroll = max(0, libScroll - vis);
-            drawLibrary();
-        }
+        onBtnA();
     } else if (digitalRead(BTN_C_PIN) == LOW) {
         Serial.println("Wake: BtnC");
-        if (state == S_READING) turnPage(+1);
-        else if (state == S_LIBRARY) {
-            int vis = (SCREEN_H - 70 - 20) / 130;
-            if (libScroll + vis < bookCount) { libScroll += vis; drawLibrary(); }
-        }
+        onBtnC();
     } else if (digitalRead(BTN_B_PIN) == LOW) {
         Serial.println("Wake: BtnB");
-        if (state == S_READING) backToLibrary();
+        onBtnB();
     } else {
         // Touch wake — GT911 INT fired. Poll touch point directly.
         Serial.println("Wake: Touch");
@@ -699,25 +698,8 @@ void handleWakeInput() {
 
         if (M5.Touch.getCount() > 0) {
             auto t = M5.Touch.getDetail();
-            int x = t.x, y = t.y;
-            Serial.printf("Wake touch: (%d, %d)\n", x, y);
-
-            switch (state) {
-                case S_LIBRARY: {
-                    int idx = bookFromY(y);
-                    if (idx >= 0) openBook(idx);
-                    break;
-                }
-                case S_READING:
-                    if      (x < ZONE_PREV) turnPage(-1);
-                    else if (x > ZONE_NEXT) turnPage(+1);
-                    else                     backToLibrary();
-                    break;
-                case S_ERROR:
-                    state = S_BOOT;
-                    break;
-                default: break;
-            }
+            Serial.printf("Wake touch: (%d, %d)\n", t.x, t.y);
+            onTap(t.x, t.y);
         } else {
             Serial.println("Wake: touch INT but no point detected");
         }
@@ -838,13 +820,13 @@ void drawLibrary() {
 
     M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
 
-    const int itemH   = 130;
-    const int startY  = 70;
+    const int itemH   = LIB_ITEM_H;
+    const int startY  = LIB_START_Y;
     const int thumbW  = 80;
     const int thumbH  = 110;
     const int textX   = 115;
     const int textW   = SCREEN_W - textX - 30;
-    const int visible = (SCREEN_H - startY - 20) / itemH;
+    const int visible = LIB_VISIBLE;
 
     // Fetch thumbnails for visible books
     for (int i = 0; i < visible && (libScroll + i) < bookCount; i++) {
@@ -898,10 +880,21 @@ void drawLibrary() {
 }
 
 int bookFromY(int y) {
-    const int startY = 70, itemH = 130;
-    if (y < startY) return -1;
-    int idx = (y - startY) / itemH + libScroll;
+    if (y < LIB_START_Y) return -1;
+    int idx = (y - LIB_START_Y) / LIB_ITEM_H + libScroll;
     return (idx >= 0 && idx < bookCount) ? idx : -1;
+}
+
+void libraryPrevScreen() {
+    if (libScroll <= 0) return;
+    libScroll = max(0, libScroll - LIB_VISIBLE);
+    drawLibrary();
+}
+
+void libraryNextScreen() {
+    if (libScroll + LIB_VISIBLE >= bookCount) return;
+    libScroll += LIB_VISIBLE;
+    drawLibrary();
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -947,19 +940,45 @@ bool openBook(int idx) {
     Serial.printf("Book: %s — %d pages, resume %d\n", curBookTitle, totalPages, curPage);
 
     cacheClear();
-    state = S_READING;
-    prefetchDone = false;
-    progressSynced = false;
+    beginReading(false);
 
     // Show page (will fetch directly if not cached yet)
     bool ok = showPage(curPage);
 
     // Start background prefetch
-    prefetchCenter = curPage;
     startPrefetch();
-    if (prefetchTask) xTaskNotifyGive(prefetchTask);
 
     return ok;
+}
+
+// Enter reading state for curBookId/curPage. `synced` = server already has curPage.
+void beginReading(bool synced) {
+    state = S_READING;
+    prefetchDone = false;
+    progressSynced = synced;
+}
+
+// Re-center prefetch on the current page and wake the worker
+void kickPrefetch() {
+    prefetchCenter = curPage;
+    if (prefetchTask) xTaskNotifyGive(prefetchTask);
+}
+
+// Draw a full-screen page JPEG plus the battery overlay
+void drawPageJpg(const uint8_t* data, int len) {
+    M5.Display.setEpdMode(epd_quality);
+    M5.Display.drawJpg(data, len, 0, 0, SCREEN_W, SCREEN_H);
+
+    // Battery percentage overlay (top-left)
+    int batt = M5.Power.getBatteryLevel();
+    char battStr[8];
+    snprintf(battStr, sizeof(battStr), "%d%%", batt);
+    M5.Display.setTextSize(2);
+    M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
+    M5.Display.fillRect(0, 0, 60, 22, TFT_WHITE);
+    M5.Display.drawString(battStr, 4, 4);
+
+    M5.Display.display();
 }
 
 bool showPage(int page) {
@@ -988,19 +1007,7 @@ bool showPage(int page) {
     }
 
     // Display FIRST — this is the priority
-    M5.Display.setEpdMode(epd_quality);
-    M5.Display.drawJpg(data, len, 0, 0, SCREEN_W, SCREEN_H);
-
-    // Battery percentage overlay (top-left)
-    int batt = M5.Power.getBatteryLevel();
-    char battStr[8];
-    snprintf(battStr, sizeof(battStr), "%d%%", batt);
-    M5.Display.setTextSize(2);
-    M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
-    M5.Display.fillRect(0, 0, 60, 22, TFT_WHITE);
-    M5.Display.drawString(battStr, 4, 4);
-
-    M5.Display.display();
+    drawPageJpg(data, len);
 
     curPage = page;
 
@@ -1020,8 +1027,7 @@ void turnPage(int delta) {
     prefetchDone = false;
     progressSynced = false;
     showPage(target);
-    prefetchCenter = curPage;
-    if (prefetchTask) xTaskNotifyGive(prefetchTask);
+    kickPrefetch();
 }
 
 void backToLibrary() {
@@ -1041,14 +1047,8 @@ void backToLibrary() {
 //  INPUT
 // ═══════════════════════════════════════════════════════════
 
-void handleTouch() {
-    auto t = M5.Touch.getDetail();
-    if (!t.wasClicked()) return;
-    if (!debounce()) return;
-
-    int x = t.x, y = t.y;
-    Serial.printf("Touch: (%d, %d)\n", x, y);
-
+// Input actions, shared by the normal loop and the wake-from-sleep path
+void onTap(int x, int y) {
     switch (state) {
         case S_LIBRARY: {
             int idx = bookFromY(y);
@@ -1067,25 +1067,33 @@ void handleTouch() {
     }
 }
 
+void onBtnA() {
+    if (state == S_READING) turnPage(-1);
+    else if (state == S_LIBRARY) libraryPrevScreen();
+}
+
+void onBtnB() {
+    if (state == S_READING) backToLibrary();
+}
+
+void onBtnC() {
+    if (state == S_READING) turnPage(+1);
+    else if (state == S_LIBRARY) libraryNextScreen();
+}
+
+void handleTouch() {
+    auto t = M5.Touch.getDetail();
+    if (!t.wasClicked()) return;
+    if (!debounce()) return;
+
+    Serial.printf("Touch: (%d, %d)\n", t.x, t.y);
+    onTap(t.x, t.y);
+}
+
 void handleButtons() {
-    if (M5.BtnA.wasClicked() && debounce()) {
-        if (state == S_READING) turnPage(-1);
-        else if (state == S_LIBRARY && libScroll > 0) {
-            int vis = (SCREEN_H - 70 - 20) / 130;
-            libScroll = max(0, libScroll - vis);
-            drawLibrary();
-        }
-    }
-    if (M5.BtnC.wasClicked() && debounce()) {
-        if (state == S_READING) turnPage(+1);
-        else if (state == S_LIBRARY) {
-            int vis = (SCREEN_H - 70 - 20) / 130;
-            if (libScroll + vis < bookCount) { libScroll += vis; drawLibrary(); }
-        }
-    }
-    if (M5.BtnB.wasClicked() && debounce()) {
-        if (state == S_READING) backToLibrary();
-    }
+    if (M5.BtnA.wasClicked() && debounce()) onBtnA();
+    if (M5.BtnC.wasClicked() && debounce()) onBtnC();
+    if (M5.BtnB.wasClicked() && debounce()) onBtnB();
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -1131,27 +1139,14 @@ void setup() {
             totalPages = rd.totalPages;
 
             // Display cached page immediately
-            M5.Display.setEpdMode(epd_quality);
-            M5.Display.drawJpg(jpegData, jpegLen, 0, 0, SCREEN_W, SCREEN_H);
-            int batt = M5.Power.getBatteryLevel();
-            char battStr[8];
-            snprintf(battStr, sizeof(battStr), "%d%%", batt);
-            M5.Display.setTextSize(2);
-            M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
-            M5.Display.fillRect(0, 0, 60, 22, TFT_WHITE);
-            M5.Display.drawString(battStr, 4, 4);
-            M5.Display.display();
+            drawPageJpg(jpegData, jpegLen);
 
             // Store in PSRAM cache for navigation (cacheStore takes ownership)
             cacheStore(curPage, jpegData, jpegLen, curPage);
 
-            state = S_READING;
-            prefetchDone = false;
-            progressSynced = true;  // no need to sync what we just restored
+            beginReading(true);        // no need to sync what we just restored
             serverCheckNeeded = true;  // check server for page drift
-            prefetchCenter = curPage;
             startPrefetch();
-            if (prefetchTask) xTaskNotifyGive(prefetchTask);
 
             lastActivity = millis();
             lastInput = millis();
@@ -1187,13 +1182,9 @@ void setup() {
             Serial.printf("Restoring: %s page %d/%d\n", curBookTitle, curPage + 1, totalPages);
 
             cacheClear();
-            state = S_READING;
-            prefetchDone = false;
-            progressSynced = false;
+            beginReading(false);
             showPage(curPage);
-            prefetchCenter = curPage;
             startPrefetch();
-            if (prefetchTask) xTaskNotifyGive(prefetchTask);
         } else {
             http.end();
             showMessage("Loading library...");
@@ -1269,8 +1260,7 @@ void loop() {
     if (state == S_READING && pageChanged) {
         pageChanged = false;
         showPage(curPage);
-        prefetchCenter = curPage;
-        if (prefetchTask) xTaskNotifyGive(prefetchTask);
+        kickPrefetch();
     }
 
     // Eager progress sync ~2s after last input (offloaded to prefetch worker)
