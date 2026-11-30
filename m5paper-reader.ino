@@ -88,7 +88,10 @@ volatile bool wifiNeeded = false;
 
 // Server sync after offline restore
 volatile bool serverCheckNeeded = false;
-volatile bool pageChanged = false;
+
+// Serializes all WiFi + HTTP use between the main loop and the prefetch
+// worker (recursive: httpGetToPsram -> ensureWiFi -> connectWiFi nest).
+SemaphoreHandle_t netMutex;
 
 // ═══════════════════════════════════════════════════════════
 //  THUMBNAIL CACHE (in PSRAM)
@@ -114,6 +117,13 @@ struct BookMeta {
     int  currentPage;   // -1 if the server didn't report one
     int  totalPages;
 };
+
+// Drift-check result handed from the prefetch worker to the main loop
+struct DriftResult {
+    BookMeta meta;
+    uint32_t gen;       // cache generation the check was made under
+};
+QueueHandle_t driftQueue;   // length 1, written with xQueueOverwrite
 
 // Reason a network operation failed, for showing on screen
 struct NetErr {
@@ -142,6 +152,8 @@ void clearThumbs() {
 void initCache() {
     cacheMutex = xSemaphoreCreateMutex();
     prefetchPassMutex = xSemaphoreCreateMutex();
+    netMutex = xSemaphoreCreateRecursiveMutex();
+    driftQueue = xQueueCreate(1, sizeof(DriftResult));
     for (int i = 0; i < CACHE_SLOTS; i++) {
         pageCache[i].pageNum = -1;
         pageCache[i].data = nullptr;
@@ -550,11 +562,21 @@ void showLibraryFailed(const NetErr& err) {
 //  NETWORK
 // ═══════════════════════════════════════════════════════════
 
+void netLock()   { xSemaphoreTakeRecursive(netMutex, portMAX_DELAY); }
+void netUnlock() { xSemaphoreGiveRecursive(netMutex); }
+
 bool wifiConnected() {
     return WiFi.status() == WL_CONNECTED;
 }
 
 bool connectWiFi() {
+    netLock();
+    bool ok = connectWiFiLocked();
+    netUnlock();
+    return ok;
+}
+
+bool connectWiFiLocked() {
     if (wifiConnected()) return true;
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true);
@@ -578,13 +600,16 @@ bool ensureWiFi() {
     return connectWiFi();
 }
 
+// Turn the radio off. Waits for any in-flight request to finish first.
 void shutdownWiFi() {
+    netLock();
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
     esp_wifi_stop();
     delay(10);  // let radio fully power down
     wifiNeeded = false;
     Serial.println("WiFi: off");
+    netUnlock();
 }
 
 #define HTTP_MAX_BODY   (2 * 1024 * 1024)   // sanity cap for downloaded images
@@ -645,6 +670,14 @@ void describeHttpError(HTTPClient& http, int code, const String& url, NetErr* er
 // failure (reason in `err` if given). Caller owns the buffer.
 uint8_t* httpGetToPsram(const String& url, uint32_t timeoutMs, int* outLen,
                         NetErr* err = nullptr) {
+    netLock();
+    uint8_t* buf = httpGetToPsramLocked(url, timeoutMs, outLen, err);
+    netUnlock();
+    return buf;
+}
+
+uint8_t* httpGetToPsramLocked(const String& url, uint32_t timeoutMs, int* outLen,
+                              NetErr* err) {
     if (!ensureWiFi()) {
         netErrSet(err, "Can't connect to WiFi \"%s\"", WIFI_SSID);
         return nullptr;
@@ -741,12 +774,15 @@ bool fetchBookMeta(const char* bookId, uint32_t timeoutMs, BookMeta* m,
 void syncProgress(int page) {
     if (curBookId[0] == '\0') return;
     if (state == S_ERROR || state == S_BOOT) return;
-    if (!ensureWiFi()) return;
-    HTTPClient http;
-    http.begin(bookUrl(curBookId) + "/progress?page=" + String(page));
-    http.setTimeout(5000);
-    http.POST("");
-    http.end();
+    netLock();
+    if (ensureWiFi()) {
+        HTTPClient http;
+        http.begin(bookUrl(curBookId) + "/progress?page=" + String(page));
+        http.setTimeout(5000);
+        http.POST("");
+        http.end();
+    }
+    netUnlock();
 }
 
 void fetchThumb(int idx) {
@@ -779,20 +815,11 @@ void prefetchPass() {
     // Check server for page drift after offline restore
     if (serverCheckNeeded && prefetchRunning) {
         serverCheckNeeded = false;
-        BookMeta meta;
-        if (fetchBookMeta(curBookId, 15000, &meta)) {
-            if (gen != cacheGeneration() || !prefetchRunning) return;  // book changed meanwhile
-            int serverPage = meta.currentPage >= 0 ? meta.currentPage : curPage;
-            if (meta.title[0]) strlcpy(curBookTitle, meta.title, sizeof(curBookTitle));
-            totalPages = meta.totalPages;
-            if (serverPage != curPage) {
-                Serial.printf("[prefetch] page drift: local=%d server=%d\n", curPage, serverPage);
-                curPage = serverPage;
-                prefetchCenter = curPage;
-                cacheClear();
-                gen = cacheGeneration();
-                pageChanged = true;
-            }
+        DriftResult r;
+        if (fetchBookMeta(curBookId, 15000, &r.meta)) {
+            // Hand the result to the main loop, which owns the book state
+            r.gen = gen;
+            xQueueOverwrite(driftQueue, &r);
         } else {
             Serial.println("[prefetch] server check failed, using local state");
         }
@@ -985,6 +1012,8 @@ void enterShutdown() {
 void enterLightSleep() {
     Serial.println("Entering light sleep...");
 
+    // Let any in-flight prefetch request finish before the radio goes off
+    stopPrefetch();
     shutdownWiFi();
     
     Serial.flush();
@@ -1010,9 +1039,9 @@ void enterLightSleep() {
     handleWakeInput();
     lastInput = millis();   // suppress duplicate touch in next loop() iteration
 
-    // Notify prefetch task to resume (WiFi reconnects lazily on cache miss)
-    if (state == S_READING && prefetchTask) {
-        xTaskNotifyGive(prefetchTask);
+    // Resume prefetch (WiFi reconnects lazily on cache miss)
+    if (state == S_READING && !prefetchRunning) {
+        startPrefetch();
     }
 }
 
@@ -1235,7 +1264,16 @@ bool showPage(int page) {
         M5.Display.drawString("Loading...", SCREEN_W - 115, 4);
         M5.Display.display();
 
-        data = fetchPageRaw(curBookId, page, &len);
+        // Wait for any in-flight worker download (often this very page),
+        // then re-check the cache before downloading it ourselves.
+        netLock();
+        if (cacheAcquire(page, &data, &len)) {
+            Serial.printf("Page %d/%d [CACHE HIT after wait]\n", page + 1, totalPages);
+            fromCache = true;
+        } else {
+            data = fetchPageRaw(curBookId, page, &len);
+        }
+        netUnlock();
         if (!data) return false;
     }
 
@@ -1252,6 +1290,25 @@ bool showPage(int page) {
     }
 
     return true;
+}
+
+// Apply a drift-check result from the worker, if one is waiting. Runs on
+// the main loop so only one task ever writes the book state.
+void applyDriftResult() {
+    DriftResult r;
+    if (xQueueReceive(driftQueue, &r, 0) != pdTRUE) return;
+    if (state != S_READING || r.gen != cacheGeneration()) return;  // stale: book changed
+
+    if (r.meta.title[0]) strlcpy(curBookTitle, r.meta.title, sizeof(curBookTitle));
+    totalPages = r.meta.totalPages;
+    int serverPage = r.meta.currentPage >= 0 ? r.meta.currentPage : curPage;
+    if (serverPage == curPage) return;
+
+    Serial.printf("Page drift: local=%d server=%d\n", curPage, serverPage);
+    curPage = serverPage;
+    cacheClear();
+    showPage(curPage);
+    kickPrefetch();
 }
 
 void turnPage(int delta) {
@@ -1482,12 +1539,8 @@ void loop() {
     handleTouch();
     handleButtons();
 
-    // Handle page drift detected by prefetch worker after offline restore
-    if (state == S_READING && pageChanged) {
-        pageChanged = false;
-        showPage(curPage);
-        kickPrefetch();
-    }
+    // Apply the prefetch worker's drift check (after offline restore)
+    applyDriftResult();
 
     // Eager progress sync ~2s after last input (offloaded to prefetch worker)
     if (state == S_READING && !progressSynced
