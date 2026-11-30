@@ -738,7 +738,24 @@ void enterLibraryError(const NetErr& err) {
 
 WiFiClient netClient;   // kept open between requests (see httpGetToPsramLocked)
 
-void netLock()   { xSemaphoreTakeRecursive(netMutex, portMAX_DELAY); }
+// Every request is bounded (WiFi connect 20 s, HTTP connect/header/body
+// timeouts), so the lock is never legitimately held this long. If it is,
+// the holder is wedged: rather than freeze for good, save the reading
+// position and restart (boot restores it).
+#define NET_LOCK_STUCK_MS   150000
+
+TaskHandle_t mainTask = nullptr;   // the Arduino loop task (set in setup)
+
+void netLock() {
+    if (xSemaphoreTakeRecursive(netMutex, pdMS_TO_TICKS(NET_LOCK_STUCK_MS)) == pdTRUE) return;
+    Serial.println("Net: lock stuck, restarting");
+    if (xTaskGetCurrentTaskHandle() == mainTask && state == S_READING && curBookId[0]) {
+        savePageToFS();
+        saveBookToNVS(false);
+    }
+    Serial.flush();
+    ESP.restart();
+}
 void netUnlock() { xSemaphoreGiveRecursive(netMutex); }
 
 bool wifiConnected() {
@@ -795,9 +812,7 @@ void shutdownWiFi() {
 
 #define HTTP_MAX_BODY   (2 * 1024 * 1024)   // sanity cap for downloaded images
 
-// Stream sink that appends into a growing PSRAM buffer. Used with
-// HTTPClient::writeToStream(), which handles Content-Length, chunked
-// transfer encoding and read-until-close bodies.
+// Stream sink that appends into a growing PSRAM buffer (see PsramSink::readBody).
 class PsramSink : public Stream {
 public:
     uint8_t* buf = nullptr;
@@ -828,6 +843,43 @@ public:
     int read() override { return -1; }
     int peek() override { return -1; }
     void flush() override {}
+
+    // Read the response body into the buffer. Returns false if it's incomplete.
+    // HTTPClient::writeToStream() never gives up on a body that stops arriving
+    // while the socket still looks connected (e.g. WiFi drops mid-download): it
+    // retries the timed-out read forever, holding the net lock, and the reader
+    // freezes. So with a Content-Length we read it ourselves and give up after
+    // `stallMs` without data. Without one (chunked or read-until-close) fall
+    // back to writeToStream, which decodes chunking; the book server always
+    // sends a Content-Length.
+    bool readBody(HTTPClient& http, uint32_t stallMs) {
+        int size = http.getSize();
+        if (size < 0) return http.writeToStream(this) > 0 && !failed;
+        if (size == 0) return true;
+        if (!reserve(size)) return false;
+
+        auto* s = http.getStreamPtr();
+        if (!s) return false;
+        uint32_t lastData = millis();
+        while ((int)len < size) {
+            int avail = s->available();
+            if (avail > 0) {
+                int n = s->read(buf + len, std::min(avail, size - (int)len));
+                if (n > 0) {
+                    len += n;
+                    lastData = millis();
+                    continue;
+                }
+            }
+            if (!s->connected()) break;
+            if (millis() - lastData > stallMs) {
+                Serial.printf("HTTP: body stalled at %u of %d bytes\n", (unsigned)len, size);
+                break;
+            }
+            delay(2);
+        }
+        return (int)len == size;
+    }
 };
 
 // Describe a non-200 response: status code plus the server's `detail`
@@ -835,7 +887,11 @@ public:
 void describeHttpError(HTTPClient& http, int code, const String& url, NetErr* err) {
     String body;
     int size = http.getSize();
-    if (size >= 0 && size <= 4096) body = http.getString();
+    if (size > 0 && size <= 4096) {
+        PsramSink sink;
+        if (sink.readBody(http, 3000)) body = String((const char*)sink.buf, sink.len);
+        free(sink.buf);
+    }
     Serial.printf("HTTP %d from %s: %s\n", code, url.c_str(), body.c_str());
     if (!err) return;
 
@@ -899,13 +955,10 @@ uint8_t* httpGetToPsramLocked(const String& url, uint32_t timeoutMs, int* outLen
 
     PsramSink sink;
     int size = http.getSize();          // -1 if chunked / no Content-Length
-    if (size > 0) sink.reserve(size);
-
-    int written = sink.failed ? -1 : http.writeToStream(&sink);
+    bool complete = sink.readBody(http, timeoutMs);
     http.end();
 
-    if (written <= 0 || sink.failed || sink.len == 0
-        || (size > 0 && (int)sink.len != size)) {
+    if (!complete || sink.failed || sink.len == 0) {
         Serial.printf("HTTP: download failed for %s (got %u of %d bytes%s)\n",
                       url.c_str(), (unsigned)sink.len, size, sink.failed ? ", out of memory" : "");
         netErrSet(err, sink.failed ? "Out of memory downloading response"
@@ -2592,6 +2645,7 @@ void setup() {
 
     Serial.begin(115200);
     Serial.println("\n=== M5Paper E-Reader v2 ===");
+    mainTask = xTaskGetCurrentTaskHandle();
     Serial.printf("Heap: %d  PSRAM: %d\n", ESP.getFreeHeap(), ESP.getFreePsram());
 
     initCache();
