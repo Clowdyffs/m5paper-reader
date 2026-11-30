@@ -26,6 +26,7 @@
 #include <driver/gpio.h>
 #include <Preferences.h>
 #include <LittleFS.h>
+#include <algorithm>
 
 // ═══════════════════════════════════════════════════════════
 //  CONFIG
@@ -51,10 +52,45 @@ const int   SERVER_PORT = CFG_SERVER_PORT;
 #define CACHE_SLOTS     8       // total PSRAM cache slots
 #define FULL_REFRESH_EVERY 10   // page turns between full (quality) e-ink refreshes
 
-// Library list layout
-#define LIB_START_Y     70      // first row, below the header
-#define LIB_ITEM_H      130     // row height
-#define LIB_VISIBLE     ((SCREEN_H - LIB_START_Y - 20) / LIB_ITEM_H)
+// Library: 3×3 cover grid
+#define HDR_H           64      // header height (title + sort pill)
+#define FTR_Y           902     // footer (pager) top
+#define GRID_COLS       3
+#define GRID_PER_PAGE   9
+#define GRID_X0         22
+#define GRID_Y0         80
+#define CELL_W          152     // cover width (also requested from the server)
+#define CELL_GAP_X      19
+#define COVER_H         190
+#define CELL_H          252     // cover + 2-line title + progress bar
+#define CELL_GAP_Y      12
+#define PILL_MAX_TEXT_W 260
+
+// Library: sort/filter dropdown
+#define MENU_W          380
+#define MENU_X          (SCREEN_W - 16 - MENU_W)
+#define MENU_Y          58
+#define MENU_ITEMS_Y    (MENU_Y + 40)
+#define MENU_ITEM_H     52
+#define MENU_SEG_Y      (MENU_ITEMS_Y + 6 * MENU_ITEM_H + 40)
+#define MENU_SEG_H      44
+#define MENU_H          (MENU_SEG_Y + MENU_SEG_H + 16 - MENU_Y)
+
+// Library: storage
+#define LIB_FILE        "/lib.json"
+#define LIB_TMP_FILE    "/lib.tmp"
+#define COVER_DIR       "/covers"
+#define COVER_RAM_MAX   45              // covers kept in PSRAM (~5 screens)
+#define COVER_WANT_MAX  18              // covers queued for download (2 screens)
+#define FS_MIN_FREE     (256 * 1024)    // stop caching covers below this much free flash
+#define LIB_REFRESH_MS  (5UL * 60 * 1000)
+
+// Fonts
+#define F_TITLE         (&fonts::FreeSansBold18pt7b)
+#define F_LABEL         (&fonts::FreeSansBold12pt7b)
+#define F_BODY          (&fonts::FreeSans12pt7b)
+#define F_SMALLB        (&fonts::FreeSansBold9pt7b)
+#define F_SMALL         (&fonts::FreeSans9pt7b)
 
 // Touch interrupt pin (GT911 INT on M5Paper)
 #define TOUCH_INT_PIN   36
@@ -103,12 +139,6 @@ SemaphoreHandle_t netMutex;
 //  THUMBNAIL CACHE (in PSRAM)
 // ═══════════════════════════════════════════════════════════
 
-struct Thumbnail {
-    uint8_t* data;
-    int      dataLen;
-    bool     tried;     // true = already attempted fetch (even if failed)
-};
-
 struct RestoreData {
     char bookId[40];
     char bookTitle[128];
@@ -136,26 +166,32 @@ QueueHandle_t driftQueue;   // length 1, written with xQueueOverwrite
 // Reason a network operation failed, for showing on screen
 struct NetErr {
     char msg[128] = "";
+    int  code = 0;      // HTTP status, or -1 for WiFi/connection failure
 };
 
-Thumbnail thumbs[32];
+// One book in the library (array lives in PSRAM, any size)
+struct Book {
+    char     id[40];
+    char     title[128];
+    char     author[64];
+    int      page;          // current page (0-based)
+    int      total;         // total pages, 0 = unknown (never opened)
+    bool     finished;
+    uint32_t lastRead;      // unix seconds, 0 = never
+    uint32_t added;         // unix seconds
+    int      published;     // original publication year, 0 = unknown
+    uint8_t* cover;         // cover JPEG in PSRAM (nullptr = not loaded)
+    int      coverLen;
+    uint32_t coverUsed;     // LRU tick
+    bool     coverFailed;   // server has no cover / download failed
+};
 
-void initThumbs() {
-    for (int i = 0; i < 32; i++) {
-        thumbs[i].data = nullptr;
-        thumbs[i].dataLen = 0;
-        thumbs[i].tried = false;
-    }
-}
+enum SortKey    { SORT_RECENT, SORT_ADDED, SORT_TITLE, SORT_AUTHOR, SORT_PUBLISHED, SORT_PROGRESS, SORT_COUNT };
+enum FilterMode { FILTER_ALL, FILTER_READING, FILTER_UNREAD, FILTER_DONE, FILTER_COUNT };
 
-void clearThumbs() {
-    for (int i = 0; i < 32; i++) {
-        if (thumbs[i].data) free(thumbs[i].data);
-        thumbs[i].data = nullptr;
-        thumbs[i].dataLen = 0;
-        thumbs[i].tried = false;
-    }
-}
+// Worker -> main loop messages
+struct LibListMsg { uint8_t* body; int len; NetErr err; };   // body nullptr = failed
+struct CoverMsg   { char id[40]; uint8_t* data; int len; };  // data nullptr = no cover
 
 void initCache() {
     cacheMutex = xSemaphoreCreateMutex();
@@ -310,16 +346,34 @@ void cacheClear() {
 enum State { S_BOOT, S_LIBRARY, S_LOADING, S_READING, S_ERROR };
 State state = S_BOOT;
 
-struct Book {
-    char id[40];
-    char title[128];
-    char author[64];
-    int  page;
-};
+// Library state
+Book*      books = nullptr;
+int        bookCount = 0;
+int*       view = nullptr;          // filtered + sorted indices into books[]
+int        viewCount = 0;
+int        libPage = 0;             // grid screen shown
+bool       menuOpen = false;        // sort/filter dropdown open
+int        pillX0 = SCREEN_W;       // left edge of the header pill (hit test)
+SortKey    sortKey = SORT_RECENT;   // not persisted: always starts on Recently read
+bool       sortDesc = true;
+FilterMode filterMode = FILTER_ALL;
+bool       libOffline = false;      // last library refresh failed
+unsigned long libRefreshedAt = 0;
+uint32_t   libHash = 0;             // hash of the last applied /api/books body
+uint32_t   libDrawnSig = 0;         // visibleSignature() at the last full draw
+uint32_t   coverTick = 0;
+char       fsPageBook[40] = "";     // book/page of the JPEG saved on flash
+int        fsPage = -1;
 
-Book  books[32];
-int   bookCount  = 0;
-int   libScroll  = 0;
+// Library work for the background worker
+volatile bool libWorkRunning = false;
+volatile bool libRefreshWanted = false;
+QueueHandle_t libListQueue;
+QueueHandle_t coverQueue;
+SemaphoreHandle_t coverWantMutex;
+char coverWant[COVER_WANT_MAX][40];
+int  coverWantCount = 0;
+int  coverWantNext = 0;
 
 char  curBookId[40]     = {};
 char  curBookTitle[128] = {};
@@ -388,6 +442,8 @@ void clearPageFS() {
     prefs.remove("jpgBook");
     prefs.remove("jpgPage");
     prefs.end();
+    fsPageBook[0] = '\0';
+    fsPage = -1;
 }
 
 // Persist current page JPEG to flash for instant restore. On any failure
@@ -429,6 +485,8 @@ void savePageToFS() {
     prefs.putString("jpgBook", curBookId);
     prefs.putInt("jpgPage", curPage);
     prefs.end();
+    strlcpy(fsPageBook, curBookId, sizeof(fsPageBook));
+    fsPage = curPage;
     Serial.printf("FS: saved page %d JPEG (%d bytes)\n", curPage, len);
 }
 
@@ -571,6 +629,7 @@ int wordWrap(const char* text, int maxW, int maxLines, char out[][48]) {
 }
 
 void showMessage(const char* line1, const char* line2 = nullptr) {
+    resetFont();
     M5.Display.setEpdMode(epd_quality);
     M5.Display.fillScreen(TFT_WHITE);
     M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
@@ -585,6 +644,7 @@ void showMessage(const char* line1, const char* line2 = nullptr) {
 
 // Error screen: title, the specific reason (word-wrapped), and a footer hint
 void showError(const char* title, const char* detail, const char* footer) {
+    resetFont();
     M5.Display.setEpdMode(epd_quality);
     M5.Display.fillScreen(TFT_WHITE);
     M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
@@ -787,6 +847,7 @@ uint8_t* httpGetToPsramLocked(const String& url, uint32_t timeoutMs, int* outLen
                               NetErr* err) {
     if (!ensureWiFi()) {
         netErrSet(err, "Can't connect to WiFi \"%s\"", WIFI_SSID);
+        if (err) err->code = -1;
         return nullptr;
     }
 
@@ -798,11 +859,13 @@ uint8_t* httpGetToPsramLocked(const String& url, uint32_t timeoutMs, int* outLen
         String why = HTTPClient::errorToString(code);
         Serial.printf("HTTP: %s for %s\n", why.c_str(), url.c_str());
         netErrSet(err, "Can't reach server %s:%d (%s)", SERVER_HOST, SERVER_PORT, why.c_str());
+        if (err) err->code = -1;
         http.end();
         return nullptr;
     }
     if (code != 200) {
         describeHttpError(http, code, url, err);
+        if (err) err->code = code;
         http.end();
         return nullptr;
     }
@@ -900,22 +963,6 @@ bool syncProgress(int page) {
     return ok;
 }
 
-void fetchThumb(int idx) {
-    if (idx < 0 || idx >= bookCount) return;
-    if (thumbs[idx].tried) return;
-    thumbs[idx].tried = true;
-
-    String url = bookUrl(books[idx].id) + "/cover?w=80&h=110";
-
-    int size = 0;
-    uint8_t* buf = httpGetToPsram(url, 10000, &size);
-    if (!buf) return;
-
-    thumbs[idx].data = buf;
-    thumbs[idx].dataLen = size;
-    Serial.printf("[thumb] cached cover %d (%d bytes)\n", idx, size);
-}
-
 // ═══════════════════════════════════════════════════════════
 //  PREFETCH TASK (runs on core 0)
 // ═══════════════════════════════════════════════════════════
@@ -1003,29 +1050,77 @@ void prefetchPass() {
     // WiFi stays on while reading — shut down happens at sleep time
 }
 
+// Library work: refresh the book list if asked, then download the covers
+// the main loop wants. Results go back through queues (see pollLibrary).
+// Runs with prefetchPassMutex held; reading (prefetchRunning) takes priority.
+void libraryPass() {
+    if (libRefreshWanted) {
+        libRefreshWanted = false;
+        LibListMsg m = {};
+        m.body = httpGetToPsram(serverBase() + "/api/books", 15000, &m.len, &m.err);
+        bool ok = m.body != nullptr;
+        if (xQueueSend(libListQueue, &m, pdMS_TO_TICKS(2000)) != pdTRUE) free(m.body);
+        if (!ok) return;   // offline: don't try covers now
+    }
+    while (libWorkRunning && !prefetchRunning) {
+        char id[40];
+        xSemaphoreTake(coverWantMutex, portMAX_DELAY);
+        bool have = coverWantNext < coverWantCount;
+        if (have) strlcpy(id, coverWant[coverWantNext++], sizeof(id));
+        xSemaphoreGive(coverWantMutex);
+        if (!have) return;
+
+        CoverMsg c = {};
+        strlcpy(c.id, id, sizeof(c.id));
+        NetErr err;
+        String url = bookUrl(id) + "/cover?w=" + String(CELL_W) + "&h=" + String(COVER_H);
+        c.data = httpGetToPsram(url, 10000, &c.len, &err);
+        if (!c.data && err.code < 0) return;   // network down: retry on a later pass
+        if (xQueueSend(coverQueue, &c, pdMS_TO_TICKS(2000)) != pdTRUE) free(c.data);
+    }
+}
+
 // Long-lived worker task. Created once and never deleted; idles while
-// prefetchRunning is false.
+// neither reading nor library work is active.
 void prefetchWorker(void* param) {
     for (;;) {
         // Wait for notification (page change) instead of polling
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5000));
 
         xSemaphoreTake(prefetchPassMutex, portMAX_DELAY);
-        if (prefetchRunning) prefetchPass();
+        if (prefetchRunning)     prefetchPass();
+        else if (libWorkRunning) libraryPass();
         xSemaphoreGive(prefetchPassMutex);
+    }
+}
+
+void ensureWorkerTask() {
+    if (prefetchTask == NULL) {
+        xTaskCreatePinnedToCore(
+            prefetchWorker, "prefetch", 8192, NULL, 1, &prefetchTask, 0
+        );
     }
 }
 
 // Start (or resume) the prefetch worker, centered on curPage, and wake it
 void startPrefetch() {
     prefetchCenter = curPage;
+    libWorkRunning = false;
     prefetchRunning = true;
-    if (prefetchTask == NULL) {
-        xTaskCreatePinnedToCore(
-            prefetchWorker, "prefetch", 8192, NULL, 1, &prefetchTask, 0
-        );
-    }
+    ensureWorkerTask();
     if (prefetchTask) xTaskNotifyGive(prefetchTask);
+}
+
+// Start (or resume) background library work and wake the worker
+void startLibraryWork() {
+    if (prefetchRunning) return;   // reading takes priority
+    libWorkRunning = true;
+    ensureWorkerTask();
+    if (prefetchTask) xTaskNotifyGive(prefetchTask);
+}
+
+void requestLibraryRefresh() {
+    libRefreshWanted = true;
 }
 
 // Pause the worker and wait for any in-flight pass (HTTP request) to end.
@@ -1034,6 +1129,7 @@ void startPrefetch() {
 // results out of the cache.
 void stopPrefetch() {
     prefetchRunning = false;
+    libWorkRunning = false;
     if (!prefetchTask) return;
     xTaskNotifyGive(prefetchTask);
     if (xSemaphoreTake(prefetchPassMutex, pdMS_TO_TICKS(40000)) == pdTRUE) {
@@ -1090,6 +1186,7 @@ void handleWakeInput() {
 
 // Draw a small "Zzz" sleep indicator in top-right corner (partial update)
 void drawSleepIcon() {
+    resetFont();
     M5.Display.setEpdMode(epd_fastest);
     M5.Display.fillRect(SCREEN_W - 70, 0, 70, 30, TFT_WHITE);
     M5.Display.setTextSize(2);
@@ -1200,133 +1297,810 @@ void enterLightSleep() {
     if (state == S_READING && !prefetchRunning) {
         startPrefetch();
     }
+    // Library: refresh if stale or offline, and finish any cover downloads
+    if (state == S_LIBRARY) {
+        if (libOffline || millis() - libRefreshedAt > LIB_REFRESH_MS) requestLibraryRefresh();
+        startLibraryWork();
+    }
 }
 
 // ═══════════════════════════════════════════════════════════
 //  LIBRARY
 // ═══════════════════════════════════════════════════════════
+//
+// 3×3 cover grid with a footer pager and a sort/filter dropdown.
+// The book list and covers are kept in PSRAM between visits and on flash
+// (offline library). The prefetch worker refreshes the list and downloads
+// covers in the background; results come back through queues and are
+// applied on the main loop (pollLibrary).
 
-bool loadLibrary(NetErr* err = nullptr) {
-    clearThumbs();
-    // Keep only the fields we use, so extra server fields can't blow the budget
+const char* const SORT_NAMES[SORT_COUNT] = {
+    "Recently read", "Recently added", "Title", "Author", "Published", "Progress"
+};
+const bool SORT_DEFAULT_DESC[SORT_COUNT] = { true, true, false, false, true, true };
+const char* const FILTER_NAMES[FILTER_COUNT] = { "All", "Reading", "Unread", "Done" };
+
+uint32_t fnv1a(const void* data, size_t len, uint32_t h = 2166136261u) {
+    const uint8_t* p = (const uint8_t*)data;
+    while (len--) { h ^= *p++; h *= 16777619u; }
+    return h;
+}
+
+void resetFont() {
+    M5.Display.setFont(&fonts::Font0);
+    M5.Display.setTextSize(1);
+    M5.Display.setTextDatum(top_left);
+}
+
+int findBook(const char* id) {
+    for (int i = 0; i < bookCount; i++) {
+        if (strcmp(books[i].id, id) == 0) return i;
+    }
+    return -1;
+}
+
+uint32_t maxLastRead() {
+    uint32_t m = 0;
+    for (int i = 0; i < bookCount; i++) m = max(m, books[i].lastRead);
+    return m;
+}
+
+// ── Sorting & filtering ───────────────────────────────────
+
+// Title without a leading article, for sorting ("The Castle" -> "Castle")
+const char* sortableTitle(const char* t) {
+    if (strncasecmp(t, "the ", 4) == 0) return t + 4;
+    if (strncasecmp(t, "an ", 3) == 0)  return t + 3;
+    if (strncasecmp(t, "a ", 2) == 0)   return t + 2;
+    return t;
+}
+
+// Surname of the first author ("Fyodor Dostoevsky, X" -> "Dostoevsky")
+void authorSurname(const char* a, char* out, size_t n) {
+    char first[64];
+    strlcpy(first, a, sizeof(first));
+    char* comma = strchr(first, ',');
+    if (comma) *comma = '\0';
+    char* sp = strrchr(first, ' ');
+    strlcpy(out, sp ? sp + 1 : first, n);
+}
+
+float bookProgress(const Book& b) {
+    if (b.finished) return 1.0f;
+    if (b.total > 0 && b.page > 0) return (float)b.page / (float)b.total;
+    return 0.0f;
+}
+
+bool passesFilter(const Book& b) {
+    switch (filterMode) {
+        case FILTER_READING: return !b.finished && b.page > 0;
+        case FILTER_UNREAD:  return !b.finished && b.page == 0;
+        case FILTER_DONE:    return b.finished;
+        default:             return true;
+    }
+}
+
+// Numeric sort key; 0 = missing (always sorted last)
+double numericKey(const Book& b) {
+    switch (sortKey) {
+        case SORT_RECENT:    return b.lastRead;
+        case SORT_ADDED:     return b.added;
+        case SORT_PUBLISHED: return b.published;
+        case SORT_PROGRESS:  return bookProgress(b);
+        default:             return 0;
+    }
+}
+
+bool bookLess(int ia, int ib) {
+    const Book& a = books[ia];
+    const Book& b = books[ib];
+    int c = 0;
+    if (sortKey == SORT_TITLE) {
+        c = strcasecmp(sortableTitle(a.title), sortableTitle(b.title));
+        if (sortDesc) c = -c;
+    } else if (sortKey == SORT_AUTHOR) {
+        char sa[48], sb[48];
+        authorSurname(a.author, sa, sizeof(sa));
+        authorSurname(b.author, sb, sizeof(sb));
+        c = strcasecmp(sa, sb);
+        if (sortDesc) c = -c;
+    } else {
+        double ka = numericKey(a), kb = numericKey(b);
+        if (ka == 0 && kb != 0) return false;     // missing values last
+        if (kb == 0 && ka != 0) return true;
+        if (ka != kb) c = (ka < kb) ? -1 : 1;
+        if (sortDesc) c = -c;
+    }
+    if (c != 0) return c < 0;
+    return strcasecmp(sortableTitle(a.title), sortableTitle(b.title)) < 0;   // tie-break
+}
+
+int libPageCount() {
+    return max(1, (viewCount + GRID_PER_PAGE - 1) / GRID_PER_PAGE);
+}
+
+// Rebuild the filtered + sorted index list
+void rebuildView() {
+    free(view);
+    view = (int*)ps_malloc(sizeof(int) * max(bookCount, 1));
+    viewCount = 0;
+    for (int i = 0; i < bookCount; i++) {
+        if (passesFilter(books[i])) view[viewCount++] = i;
+    }
+    std::sort(view, view + viewCount, bookLess);
+    libPage = constrain(libPage, 0, libPageCount() - 1);
+}
+
+// ── Parsing / persistence ─────────────────────────────────
+
+// Parse an /api/books body into a new books[] array, carrying over
+// covers already in memory. Returns false on bad JSON.
+bool parseLibrary(const uint8_t* body, int len) {
     JsonDocument filter;
     JsonObject f = filter["books"].add<JsonObject>();
-    f["id"] = true;
-    f["title"] = true;
-    f["author"] = true;
-    f["current_page"] = true;
-
-    JsonDocument doc(&spiRamAllocator);
-    if (!httpGetJson(serverBase() + "/api/books", 15000, doc, &filter, err)) return false;
-
-    bookCount = 0;
-    for (JsonObject b : doc["books"].as<JsonArray>()) {
-        if (bookCount >= 32) break;
-        if (!b["id"].is<const char*>()) continue;   // can't open a book without an id
-        strlcpy(books[bookCount].id,     b["id"]     | "", sizeof(books[0].id));
-        strlcpy(books[bookCount].title,  b["title"]  | "Untitled", sizeof(books[0].title));
-        strlcpy(books[bookCount].author, b["author"] | "Unknown",  sizeof(books[0].author));
-        books[bookCount].page = b["current_page"] | 0;
-        bookCount++;
+    for (const char* k : { "id", "title", "author", "current_page", "total_pages",
+                           "finished", "last_read", "added", "published" }) {
+        f[k] = true;
     }
+    JsonDocument doc(&spiRamAllocator);
+    DeserializationError e = deserializeJson(doc, (const char*)body, len,
+                                             DeserializationOption::Filter(filter));
+    if (e) {
+        Serial.printf("Library: JSON %s\n", e.c_str());
+        return false;
+    }
+    JsonArray arr = doc["books"].as<JsonArray>();
+    int n = arr.size();
+    Book* nb = (Book*)ps_calloc(max(n, 1), sizeof(Book));
+    if (!nb) return false;
+
+    int cnt = 0;
+    for (JsonObject b : arr) {
+        if (!b["id"].is<const char*>()) continue;   // can't open a book without an id
+        Book& k = nb[cnt++];
+        strlcpy(k.id,     b["id"]     | "",         sizeof(k.id));
+        strlcpy(k.title,  b["title"]  | "Untitled", sizeof(k.title));
+        strlcpy(k.author, b["author"] | "Unknown",  sizeof(k.author));
+        k.page      = b["current_page"] | 0;
+        k.total     = b["total_pages"]  | 0;
+        k.finished  = b["finished"]     | false;
+        k.lastRead  = b["last_read"]    | 0;
+        k.added     = b["added"]        | 0;
+        k.published = b["published"]    | 0;
+        int old = findBook(k.id);
+        if (old >= 0) {   // keep the cover we already have
+            k.cover = books[old].cover;
+            k.coverLen = books[old].coverLen;
+            k.coverUsed = books[old].coverUsed;
+            k.coverFailed = books[old].coverFailed;
+            books[old].cover = nullptr;
+        }
+    }
+    for (int i = 0; i < bookCount; i++) free(books[i].cover);
+    free(books);
+    books = nb;
+    bookCount = cnt;
+    rebuildView();
     Serial.printf("Library: %d books\n", bookCount);
     return true;
 }
 
-void drawLibrary() {
-    M5.Display.setEpdMode(epd_quality);
-    M5.Display.fillScreen(TFT_WHITE);
+void saveLibraryFS(const uint8_t* body, int len) {
+    File f = LittleFS.open(LIB_TMP_FILE, "w");
+    if (!f) return;
+    bool ok = (int)f.write(body, len) == len;
+    f.close();
+    if (ok) {
+        LittleFS.remove(LIB_FILE);
+        ok = LittleFS.rename(LIB_TMP_FILE, LIB_FILE);
+    }
+    if (!ok) LittleFS.remove(LIB_TMP_FILE);
+    Serial.printf("FS: library %s (%d bytes)\n", ok ? "saved" : "save failed", len);
+}
 
-    // Header
-    M5.Display.fillRect(0, 0, SCREEN_W, 60, TFT_BLACK);
-    M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
-    M5.Display.setTextSize(3);
-    drawCentered("Library", 18);
+// Load the last library list saved on flash (offline library)
+bool loadLibraryFS() {
+    File f = LittleFS.open(LIB_FILE, "r");
+    if (!f) return false;
+    int len = f.size();
+    uint8_t* buf = len > 0 ? (uint8_t*)ps_malloc(len) : nullptr;
+    bool ok = buf && (int)f.read(buf, len) == len;
+    f.close();
+    if (ok) ok = parseLibrary(buf, len);
+    if (ok) libHash = fnv1a(buf, len);
+    free(buf);
+    Serial.printf("FS: library %s\n", ok ? "loaded" : "not available");
+    return ok;
+}
 
+// Apply a freshly downloaded list. Saves it to flash if it changed.
+bool applyLibraryBody(const uint8_t* body, int len) {
+    uint32_t h = fnv1a(body, len);
+    libRefreshedAt = millis();
+    libOffline = false;
+    if (h == libHash && bookCount > 0) return true;   // unchanged
+    if (!parseLibrary(body, len)) return false;
+    libHash = h;
+    saveLibraryFS(body, len);
+    cleanupCoversFS();
+    return true;
+}
+
+// Blocking download of the library (boot / retry paths)
+bool loadLibrary(NetErr* err = nullptr) {
+    int len = 0;
+    uint8_t* body = httpGetToPsram(serverBase() + "/api/books", 15000, &len, err);
+    if (!body) return false;
+    bool ok = applyLibraryBody(body, len);
+    free(body);
+    if (!ok) netErrSet(err, "Bad response from server (library)");
+    return ok;
+}
+
+// ── Covers: RAM + flash ───────────────────────────────────
+
+String coverPath(const char* id) {
+    return String(COVER_DIR "/") + id + ".jpg";
+}
+
+bool loadCoverFS(int bi) {
+    String p = coverPath(books[bi].id);
+    if (!LittleFS.exists(p)) return false;
+    File f = LittleFS.open(p, "r");
+    if (!f) return false;
+    int len = f.size();
+    uint8_t* buf = len > 0 ? (uint8_t*)ps_malloc(len) : nullptr;
+    bool ok = buf && (int)f.read(buf, len) == len;
+    f.close();
+    if (!ok) { free(buf); return false; }
+    books[bi].cover = buf;
+    books[bi].coverLen = len;
+    return true;
+}
+
+void saveCoverFS(int bi) {
+    if (LittleFS.totalBytes() - LittleFS.usedBytes() < FS_MIN_FREE) return;   // keep room
+    File f = LittleFS.open(coverPath(books[bi].id), "w");
+    if (!f) return;
+    bool ok = (int)f.write(books[bi].cover, books[bi].coverLen) == books[bi].coverLen;
+    f.close();
+    if (!ok) LittleFS.remove(coverPath(books[bi].id));
+}
+
+// Remove flash covers of books that are no longer in the library
+void cleanupCoversFS() {
+    File dir = LittleFS.open(COVER_DIR);
+    if (!dir || !dir.isDirectory()) return;
+    String stale[16];
+    int n = 0;
+    for (File f = dir.openNextFile(); f && n < 16; f = dir.openNextFile()) {
+        String name = f.name();
+        int dot = name.lastIndexOf('.');
+        if (dot > 0 && findBook(name.substring(0, dot).c_str()) < 0) stale[n++] = name;
+    }
+    dir.close();
+    for (int i = 0; i < n; i++) LittleFS.remove(String(COVER_DIR "/") + stale[i]);
+}
+
+// Make sure a book's cover is in RAM if we have it anywhere locally
+bool ensureCover(int bi) {
+    if (books[bi].cover) return true;
+    return loadCoverFS(bi);
+}
+
+bool isVisible(int bi) {
+    for (int s = 0; s < GRID_PER_PAGE; s++) {
+        int v = libPage * GRID_PER_PAGE + s;
+        if (v < viewCount && view[v] == bi) return true;
+    }
+    return false;
+}
+
+// Bound cover RAM: drop the least recently shown covers not on screen
+void evictCovers() {
+    int inRam = 0;
+    for (int i = 0; i < bookCount; i++) if (books[i].cover) inRam++;
+    while (inRam > COVER_RAM_MAX) {
+        int victim = -1;
+        for (int i = 0; i < bookCount; i++) {
+            if (!books[i].cover || isVisible(i)) continue;
+            if (victim < 0 || books[i].coverUsed < books[victim].coverUsed) victim = i;
+        }
+        if (victim < 0) break;
+        free(books[victim].cover);
+        books[victim].cover = nullptr;
+        books[victim].coverLen = 0;
+        inRam--;
+    }
+}
+
+// Tell the worker which covers to download: this screen first, then the next
+void setCoverWants() {
+    xSemaphoreTake(coverWantMutex, portMAX_DELAY);
+    coverWantCount = 0;
+    coverWantNext = 0;
+    for (int v = libPage * GRID_PER_PAGE;
+         v < min(viewCount, (libPage + 2) * GRID_PER_PAGE) && coverWantCount < COVER_WANT_MAX; v++) {
+        int bi = view[v];
+        if (books[bi].coverFailed || ensureCover(bi)) continue;
+        strlcpy(coverWant[coverWantCount++], books[bi].id, sizeof(coverWant[0]));
+    }
+    bool any = coverWantCount > 0;
+    xSemaphoreGive(coverWantMutex);
+    evictCovers();
+    if (any) startLibraryWork();
+}
+
+// ── Offline helpers ───────────────────────────────────────
+
+// Can this book be opened without the network? (its page is saved on flash)
+bool openableOffline(int bi) {
+    return books[bi].total > 0 && strcmp(fsPageBook, books[bi].id) == 0;
+}
+
+// ── Drawing ───────────────────────────────────────────────
+
+int cellX(int slot) { return GRID_X0 + (slot % GRID_COLS) * (CELL_W + CELL_GAP_X); }
+int cellY(int slot) { return GRID_Y0 + (slot / GRID_COLS) * (CELL_H + CELL_GAP_Y); }
+
+// -1 = no bar (unread), -2 = "p. N" text (total unknown), else filled pixels
+int barFill(const Book& b) {
+    if (b.finished) return CELL_W;
+    if (b.page > 0 && b.total > 0) return max(4, (int)(CELL_W * bookProgress(b)));
+    if (b.page > 0) return -2;
+    return -1;
+}
+
+String pillLabel() {
+    String s = SORT_NAMES[sortKey];
+    if (filterMode != FILTER_ALL) s += String(" - ") + FILTER_NAMES[filterMode];
+    return s;
+}
+
+void drawPill(bool open) {
+    String label = pillLabel();
+    M5.Display.setFont(F_LABEL);
+    if (M5.Display.textWidth(label) > PILL_MAX_TEXT_W) M5.Display.setFont(F_SMALLB);
+    int tw = M5.Display.textWidth(label);
+    int w = tw + 48, h = 40;
+    int x = SCREEN_W - 18 - w, y = 12;
+    pillX0 = x;
+    M5.Display.fillRect(x - 4, y - 2, w + 8, h + 4, TFT_WHITE);
+    uint16_t fg = open ? TFT_WHITE : TFT_BLACK, bg = open ? TFT_BLACK : TFT_WHITE;
+    M5.Display.fillRoundRect(x, y, w, h, h / 2, TFT_BLACK);
+    if (!open) M5.Display.fillRoundRect(x + 2, y + 2, w - 4, h - 4, h / 2 - 2, TFT_WHITE);
+    M5.Display.setTextColor(fg, bg);
+    M5.Display.setTextDatum(middle_left);
+    M5.Display.drawString(label, x + 16, y + h / 2 + 1);
+    int cx = x + w - 20, cy = y + h / 2;
+    if (open) M5.Display.fillTriangle(cx - 6, cy + 3, cx + 6, cy + 3, cx, cy - 4, fg);
+    else      M5.Display.fillTriangle(cx - 6, cy - 3, cx + 6, cy - 3, cx, cy + 4, fg);
+    M5.Display.setTextDatum(top_left);
+}
+
+void drawLibHeader() {
     M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
-
-    const int itemH   = LIB_ITEM_H;
-    const int startY  = LIB_START_Y;
-    const int thumbW  = 80;
-    const int thumbH  = 110;
-    const int textX   = 115;
-    const int textW   = SCREEN_W - textX - 30;
-    const int visible = LIB_VISIBLE;
-
-    // Fetch thumbnails for visible books
-    for (int i = 0; i < visible && (libScroll + i) < bookCount; i++) {
-        fetchThumb(libScroll + i);
-    }
-
-    for (int i = 0; i < visible && (libScroll + i) < bookCount; i++) {
-        int idx = libScroll + i;
-        int y   = startY + i * itemH;
-
-        M5.Display.drawRect(20, y, SCREEN_W - 40, itemH - 10, TFT_BLACK);
-
-        // Cover thumbnail
-        if (thumbs[idx].data) {
-            M5.Display.drawJpg(thumbs[idx].data, thumbs[idx].dataLen,
-                               25, y + 5, thumbW, thumbH);
-        } else {
-            M5.Display.drawRect(25, y + 5, thumbW, thumbH, TFT_DARKGREY);
-        }
-
-        // Title (word-wrapped, up to 2 lines)
-        M5.Display.setTextSize(3);
-        M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
-        char titleLines[2][48];
-        int nLines = wordWrap(books[idx].title, textW, 2, titleLines);
-        int titleY = y + 10;
-        for (int l = 0; l < nLines; l++) {
-            M5.Display.drawString(titleLines[l], textX, titleY + l * 28);
-        }
-
-        // Author
-        int authorY = titleY + nLines * 28 + 4;
-        M5.Display.setTextSize(2);
+    M5.Display.setFont(F_TITLE);
+    M5.Display.drawString("Library", 22, 16);
+    if (libOffline) {
+        int x = 22 + M5.Display.textWidth("Library") + 14;
+        M5.Display.setFont(F_SMALL);
         M5.Display.setTextColor(TFT_DARKGREY, TFT_WHITE);
-        M5.Display.drawString(books[idx].author, textX, authorY);
-
-        // Page progress
-        if (books[idx].page > 0) {
-            char prog[32];
-            snprintf(prog, sizeof(prog), "Page %d", books[idx].page);
-            M5.Display.drawString(prog, textX, authorY + 22);
-        }
+        M5.Display.drawString("Offline", x, 30);
+        M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
     }
+    drawPill(menuOpen);
+    M5.Display.fillRect(0, HDR_H - 3, SCREEN_W, 3, TFT_BLACK);
+}
 
-    M5.Display.setTextSize(2);
-    M5.Display.setTextColor(TFT_DARKGREY, TFT_WHITE);
-    if (libScroll > 0) drawCentered("^ scroll up ^", startY - 18);
-    if (libScroll + visible < bookCount) drawCentered("v scroll down v", SCREEN_H - 22);
+void drawCellCover(int slot, int bi) {
+    int x = cellX(slot), y = cellY(slot);
+    Book& b = books[bi];
+    M5.Display.fillRect(x, y, CELL_W, COVER_H, TFT_WHITE);
+    if (b.cover) {
+        b.coverUsed = ++coverTick;
+        M5.Display.drawJpg(b.cover, b.coverLen, x, y, CELL_W, COVER_H, 0, 0,
+                           1.0f, 0.0f, datum_t::middle_center);
+    } else {
+        M5.Display.fillRect(x, y, CELL_W, COVER_H, TFT_LIGHTGREY);
+    }
+    M5.Display.drawRect(x, y, CELL_W, COVER_H, TFT_BLACK);
+    M5.Display.drawRect(x + 1, y + 1, CELL_W - 2, COVER_H - 2, TFT_BLACK);
 
+    if (libOffline && !openableOffline(bi)) {   // can't open this one right now
+        int by = y + COVER_H - 34;
+        M5.Display.fillRect(x + 6, by, CELL_W - 12, 28, TFT_WHITE);
+        M5.Display.drawRect(x + 6, by, CELL_W - 12, 28, TFT_BLACK);
+        M5.Display.setFont(F_SMALL);
+        M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
+        M5.Display.setTextDatum(middle_center);
+        M5.Display.drawString("Needs WiFi", x + CELL_W / 2, by + 14);
+        M5.Display.setTextDatum(top_left);
+    }
+}
+
+void drawCell(int slot, int bi) {
+    const Book& b = books[bi];
+    int x = cellX(slot), y = cellY(slot);
+    drawCellCover(slot, bi);
+
+    // Title, up to 2 lines
+    M5.Display.setFont(F_SMALLB);
+    M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
+    char lines[2][48];
+    int n = wordWrap(b.title, CELL_W, 2, lines);
+    for (int l = 0; l < n; l++) M5.Display.drawString(lines[l], x, y + COVER_H + 7 + l * 21);
+
+    // Progress
+    int by = y + COVER_H + 54;
+    int fill = barFill(b);
+    if (fill == -2) {
+        char p[24];
+        snprintf(p, sizeof(p), "p. %d", b.page + 1);
+        M5.Display.setFont(F_SMALL);
+        M5.Display.setTextColor(TFT_DARKGREY, TFT_WHITE);
+        M5.Display.drawString(p, x, by - 4);
+    } else if (fill < 0) {
+        M5.Display.drawRoundRect(x, by, CELL_W, 8, 4, TFT_LIGHTGREY);
+    } else {
+        M5.Display.drawRoundRect(x, by, CELL_W, 8, 4, TFT_BLACK);
+        M5.Display.fillRoundRect(x, by, fill, 8, 4, TFT_BLACK);
+    }
+}
+
+void drawLibFooter() {
+    M5.Display.fillRect(0, FTR_Y, SCREEN_W, SCREEN_H - FTR_Y, TFT_WHITE);
+    M5.Display.fillRect(0, FTR_Y, SCREEN_W, 2, TFT_BLACK);
+    int cy = FTR_Y + (SCREEN_H - FTR_Y) / 2;
+    int pages = libPageCount();
+    bool hasPrev = libPage > 0, hasNext = libPage < pages - 1;
+
+    M5.Display.setFont(F_LABEL);
+    M5.Display.setTextDatum(middle_left);
+    uint16_t c = hasPrev ? TFT_BLACK : TFT_LIGHTGREY;
+    M5.Display.fillTriangle(30, cy, 42, cy - 9, 42, cy + 9, c);
+    M5.Display.setTextColor(c, TFT_WHITE);
+    M5.Display.drawString("Prev", 52, cy + 1);
+
+    c = hasNext ? TFT_BLACK : TFT_LIGHTGREY;
+    M5.Display.setTextDatum(middle_right);
+    M5.Display.setTextColor(c, TFT_WHITE);
+    M5.Display.drawString("Next", SCREEN_W - 52, cy + 1);
+    M5.Display.fillTriangle(SCREEN_W - 30, cy, SCREEN_W - 42, cy - 9, SCREEN_W - 42, cy + 9, c);
+
+    char ind[24];
+    snprintf(ind, sizeof(ind), "%d / %d", libPage + 1, pages);
+    M5.Display.setTextDatum(middle_center);
+    M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
+    M5.Display.drawString(ind, SCREEN_W / 2, cy + 1);
+    M5.Display.setTextDatum(top_left);
+}
+
+// Short message in the footer centre (until the next redraw)
+void libToast(const char* text) {
+    resetFont();
+    M5.Display.setEpdMode(epd_fast);
+    int cy = FTR_Y + (SCREEN_H - FTR_Y) / 2;
+    M5.Display.fillRect(150, FTR_Y + 4, SCREEN_W - 300, SCREEN_H - FTR_Y - 6, TFT_WHITE);
+    M5.Display.setFont(F_LABEL);
+    M5.Display.setTextDatum(middle_center);
+    M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
+    M5.Display.drawString(text, SCREEN_W / 2, cy + 1);
+    resetFont();
     M5.Display.display();
 }
 
-int bookFromY(int y) {
-    if (y < LIB_START_Y) return -1;
-    int idx = (y - LIB_START_Y) / LIB_ITEM_H + libScroll;
-    return (idx >= 0 && idx < bookCount) ? idx : -1;
+// Hash of what the current screen shows, to skip no-op redraws
+uint32_t visibleSignature() {
+    uint32_t h = fnv1a(&libPage, sizeof(libPage));
+    int hdr[5] = { viewCount, (int)sortKey, (int)sortDesc, (int)filterMode, (int)libOffline };
+    h = fnv1a(hdr, sizeof(hdr), h);
+    for (int s = 0; s < GRID_PER_PAGE; s++) {
+        int v = libPage * GRID_PER_PAGE + s;
+        if (v >= viewCount) break;
+        const Book& b = books[view[v]];
+        int vals[3] = { barFill(b), b.page, (int)(libOffline && !openableOffline(view[v])) };
+        h = fnv1a(b.id, strlen(b.id), h);
+        h = fnv1a(b.title, strlen(b.title), h);
+        h = fnv1a(vals, sizeof(vals), h);
+    }
+    return h;
 }
 
-void libraryPrevScreen() {
-    if (libScroll <= 0) return;
-    libScroll = max(0, libScroll - LIB_VISIBLE);
+void drawLibrary() {
+    resetFont();
+    M5.Display.setEpdMode(epd_quality);
+    M5.Display.fillScreen(TFT_WHITE);
+    drawLibHeader();
+
+    if (bookCount == 0) {
+        M5.Display.setFont(F_LABEL);
+        M5.Display.setTextColor(TFT_DARKGREY, TFT_WHITE);
+        M5.Display.setTextDatum(middle_center);
+        M5.Display.drawString("Loading library...", SCREEN_W / 2, SCREEN_H / 2);
+    } else if (viewCount == 0) {
+        M5.Display.setTextDatum(middle_center);
+        M5.Display.setFont(F_LABEL);
+        M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
+        M5.Display.drawString("No books here", SCREEN_W / 2, SCREEN_H / 2 - 20);
+        M5.Display.setFont(F_SMALL);
+        M5.Display.setTextColor(TFT_DARKGREY, TFT_WHITE);
+        M5.Display.drawString("Tap the menu above to show other books", SCREEN_W / 2, SCREEN_H / 2 + 16);
+    } else {
+        for (int s = 0; s < GRID_PER_PAGE; s++) {
+            int v = libPage * GRID_PER_PAGE + s;
+            if (v >= viewCount) break;
+            ensureCover(view[v]);
+            drawCell(s, view[v]);
+        }
+    }
+    drawLibFooter();
+    resetFont();
+    M5.Display.display();
+    libDrawnSig = visibleSignature();
+}
+
+// ── Sort / filter dropdown ────────────────────────────────
+
+void drawMenu() {
+    resetFont();
+    M5.Display.setEpdMode(epd_fast);
+    drawPill(true);
+    M5.Display.fillRect(MENU_X + 6, MENU_Y + 6, MENU_W, MENU_H, TFT_BLACK);   // shadow
+    M5.Display.fillRect(MENU_X, MENU_Y, MENU_W, MENU_H, TFT_WHITE);
+    for (int i = 0; i < 3; i++) M5.Display.drawRect(MENU_X + i, MENU_Y + i, MENU_W - 2 * i, MENU_H - 2 * i, TFT_BLACK);
+
+    M5.Display.setFont(F_SMALLB);
+    M5.Display.setTextColor(TFT_DARKGREY, TFT_WHITE);
+    M5.Display.drawString("SORT BY", MENU_X + 20, MENU_Y + 14);
+
+    for (int i = 0; i < SORT_COUNT; i++) {
+        int y = MENU_ITEMS_Y + i * MENU_ITEM_H;
+        bool on = (i == sortKey);
+        M5.Display.drawFastHLine(MENU_X + 3, y, MENU_W - 6, TFT_LIGHTGREY);
+        int cx = MENU_X + 30, cy = y + MENU_ITEM_H / 2;
+        M5.Display.drawCircle(cx, cy, 9, TFT_BLACK);
+        M5.Display.drawCircle(cx, cy, 8, TFT_BLACK);
+        if (on) M5.Display.fillCircle(cx, cy, 5, TFT_BLACK);
+        M5.Display.setFont(on ? F_LABEL : F_BODY);
+        M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
+        M5.Display.setTextDatum(middle_left);
+        M5.Display.drawString(SORT_NAMES[i], MENU_X + 50, cy + 1);
+        if (on) {   // direction tag; tap the selected row again to flip it
+            const char* dir;
+            bool text = (i == SORT_TITLE || i == SORT_AUTHOR);
+            if (text)                  dir = sortDesc ? "Z-A" : "A-Z";
+            else if (i == SORT_PROGRESS) dir = sortDesc ? "most" : "least";
+            else                       dir = sortDesc ? "newest" : "oldest";
+            M5.Display.setFont(F_SMALLB);
+            int tw = M5.Display.textWidth(dir);
+            int bx = MENU_X + MENU_W - 20 - tw - 26;
+            M5.Display.drawRoundRect(bx, cy - 13, tw + 26, 26, 5, TFT_BLACK);
+            int tx = bx + 8;
+            if (sortDesc) M5.Display.fillTriangle(tx, cy - 3, tx + 8, cy - 3, tx + 4, cy + 4, TFT_BLACK);
+            else          M5.Display.fillTriangle(tx, cy + 3, tx + 8, cy + 3, tx + 4, cy - 4, TFT_BLACK);
+            M5.Display.drawString(dir, tx + 13, cy + 1);
+        }
+        M5.Display.setTextDatum(top_left);
+    }
+
+    M5.Display.setFont(F_SMALLB);
+    M5.Display.setTextColor(TFT_DARKGREY, TFT_WHITE);
+    M5.Display.drawString("SHOW", MENU_X + 20, MENU_SEG_Y - 30);
+    int segW = (MENU_W - 40) / FILTER_COUNT;
+    for (int i = 0; i < FILTER_COUNT; i++) {
+        int x = MENU_X + 20 + i * segW;
+        bool on = (i == filterMode);
+        if (on) M5.Display.fillRect(x, MENU_SEG_Y, segW, MENU_SEG_H, TFT_BLACK);
+        M5.Display.drawRect(x, MENU_SEG_Y, segW + 1, MENU_SEG_H, TFT_BLACK);
+        M5.Display.drawRect(x + 1, MENU_SEG_Y + 1, segW - 1, MENU_SEG_H - 2, TFT_BLACK);
+        M5.Display.setTextColor(on ? TFT_WHITE : TFT_BLACK, on ? TFT_BLACK : TFT_WHITE);
+        M5.Display.setTextDatum(middle_center);
+        M5.Display.drawString(FILTER_NAMES[i], x + segW / 2, MENU_SEG_Y + MENU_SEG_H / 2 + 1);
+    }
+    resetFont();
+    M5.Display.display();
+}
+
+void openMenu() {
+    menuOpen = true;
+    drawMenu();
+}
+
+void closeMenu() {
+    menuOpen = false;
     drawLibrary();
+    setCoverWants();
+}
+
+// Handle a tap while the dropdown is open
+void menuTap(int x, int y) {
+    bool inPanel = x >= MENU_X && x < MENU_X + MENU_W && y >= MENU_Y && y < MENU_Y + MENU_H;
+    if (!inPanel) {   // tap outside (incl. the pill) closes it
+        closeMenu();
+        return;
+    }
+    if (y >= MENU_ITEMS_Y && y < MENU_ITEMS_Y + SORT_COUNT * MENU_ITEM_H) {
+        int i = (y - MENU_ITEMS_Y) / MENU_ITEM_H;
+        if (i == sortKey) sortDesc = !sortDesc;
+        else { sortKey = (SortKey)i; sortDesc = SORT_DEFAULT_DESC[i]; }
+    } else if (y >= MENU_SEG_Y && y < MENU_SEG_Y + MENU_SEG_H) {
+        int segW = (MENU_W - 40) / FILTER_COUNT;
+        int i = constrain((x - MENU_X - 20) / segW, 0, FILTER_COUNT - 1);
+        filterMode = (FilterMode)i;
+    } else {
+        return;   // labels / padding: ignore
+    }
+    libPage = 0;
+    rebuildView();
+    closeMenu();
+}
+
+// ── Navigation & input ────────────────────────────────────
+
+void libraryPrevScreen() {
+    if (menuOpen || libPage <= 0) return;
+    libPage--;
+    drawLibrary();
+    setCoverWants();
 }
 
 void libraryNextScreen() {
-    if (libScroll + LIB_VISIBLE >= bookCount) return;
-    libScroll += LIB_VISIBLE;
+    if (menuOpen || libPage >= libPageCount() - 1) return;
+    libPage++;
     drawLibrary();
+    setCoverWants();
+}
+
+// Grid slot under a tap, or -1
+int slotAt(int x, int y) {
+    for (int s = 0; s < GRID_PER_PAGE; s++) {
+        int cx = cellX(s), cy = cellY(s);
+        if (x >= cx - CELL_GAP_X / 2 && x < cx + CELL_W + CELL_GAP_X / 2 &&
+            y >= cy && y < cy + CELL_H + CELL_GAP_Y) return s;
+    }
+    return -1;
+}
+
+void onLibraryTap(int x, int y) {
+    if (menuOpen) { menuTap(x, y); return; }
+    if (y < HDR_H) {
+        if (x >= pillX0 - 10) openMenu();
+        return;
+    }
+    if (y >= FTR_Y) {
+        if (x < SCREEN_W / 3) libraryPrevScreen();
+        else if (x > SCREEN_W * 2 / 3) libraryNextScreen();
+        return;
+    }
+    int s = slotAt(x, y);
+    int v = libPage * GRID_PER_PAGE + s;
+    if (s < 0 || v >= viewCount) return;
+    int bi = view[v];
+    if (libOffline) {
+        if (openableOffline(bi)) { openBookOffline(bi); return; }
+        libToast("Needs WiFi");
+        requestLibraryRefresh();   // maybe it's back
+        startLibraryWork();
+        return;
+    }
+    openBook(bi);
+}
+
+// Show the library (from memory), then refresh it in the background
+void enterLibrary(bool refresh) {
+    state = S_LIBRARY;
+    menuOpen = false;
+    lastActivity = millis();
+    if (bookCount > 0) rebuildView();
+    drawLibrary();
+    setCoverWants();
+    if (refresh) {
+        requestLibraryRefresh();
+        startLibraryWork();
+    }
+}
+
+// ── Results from the worker (main loop) ───────────────────
+
+void onLibraryList(LibListMsg& m) {
+    if (!m.body) {
+        Serial.printf("Library refresh failed: %s\n", m.err.msg);
+        if (bookCount == 0) {
+            if (state == S_LIBRARY) enterLibraryError(m.err);
+            return;
+        }
+        bool changed = !libOffline;
+        libOffline = true;
+        if (changed && state == S_LIBRARY && !menuOpen) drawLibrary();
+        return;
+    }
+    bool ok = applyLibraryBody(m.body, m.len);
+    free(m.body);
+    if (!ok) return;
+    if (state == S_LIBRARY && !menuOpen) {
+        if (visibleSignature() != libDrawnSig) drawLibrary();
+        setCoverWants();
+    }
+}
+
+void onCover(CoverMsg& c) {
+    int bi = findBook(c.id);
+    if (bi < 0) { free(c.data); return; }
+    if (!c.data) { books[bi].coverFailed = true; return; }
+    free(books[bi].cover);
+    books[bi].cover = c.data;
+    books[bi].coverLen = c.len;
+    saveCoverFS(bi);
+    if (state == S_LIBRARY && !menuOpen) {
+        for (int s = 0; s < GRID_PER_PAGE; s++) {
+            int v = libPage * GRID_PER_PAGE + s;
+            if (v < viewCount && view[v] == bi) {
+                resetFont();
+                M5.Display.setEpdMode(epd_quality);
+                drawCellCover(s, bi);
+                resetFont();
+                M5.Display.display();
+                break;
+            }
+        }
+    }
+    evictCovers();
+}
+
+void pollLibrary() {
+    LibListMsg m;
+    while (xQueueReceive(libListQueue, &m, 0) == pdTRUE) onLibraryList(m);
+    CoverMsg c;
+    while (xQueueReceive(coverQueue, &c, 0) == pdTRUE) onCover(c);
+}
+
+void initLibrary() {
+    coverWantMutex = xSemaphoreCreateMutex();
+    libListQueue = xQueueCreate(1, sizeof(LibListMsg));
+    coverQueue = xQueueCreate(4, sizeof(CoverMsg));
+    if (!LittleFS.exists(COVER_DIR)) LittleFS.mkdir(COVER_DIR);
+    Preferences prefs;
+    prefs.begin("reader", true);
+    prefs.getString("jpgBook", fsPageBook, sizeof(fsPageBook));
+    fsPage = prefs.getInt("jpgPage", -1);
+    prefs.end();
 }
 
 // ═══════════════════════════════════════════════════════════
 //  READING
 // ═══════════════════════════════════════════════════════════
 
+// Open a book whose current page is saved on flash, without the network
+bool openBookOffline(int idx) {
+    int len = 0;
+    uint8_t* jpg = loadPageFromFS(books[idx].id, fsPage, &len);
+    if (!jpg) {
+        libToast("Needs WiFi");
+        return false;
+    }
+    stopPrefetch();
+    strlcpy(curBookId,    books[idx].id,    sizeof(curBookId));
+    strlcpy(curBookTitle, books[idx].title, sizeof(curBookTitle));
+    curPage = fsPage;
+    totalPages = books[idx].total;
+    curBookIsPdf = false;
+    Serial.printf("Book (offline): %s page %d/%d\n", curBookTitle, curPage + 1, totalPages);
+
+    cacheClear();
+    beginReading(false);
+    requestFullRefresh();
+    drawPageJpg(jpg, len);
+    cacheStore(curPage, jpg, len, curPage);
+    displayedPage = curPage;
+    trustServerPage = false;      // our saved page wins; pushed when back online
+    serverCheckNeeded = true;
+    startPrefetch();
+    return true;
+}
+
 bool openBook(int idx) {
+    libWorkRunning = false;       // stop cover downloads; reading takes over
     state = S_LOADING;
     showMessage("Opening...", books[idx].title);
 
@@ -1393,6 +2167,7 @@ void requestFullRefresh() {
 
 // Draw a full-screen page JPEG plus the battery overlay
 void drawPageJpg(const uint8_t* data, int len) {
+    resetFont();
     bool full = curBookIsPdf || turnsSinceFullRefresh >= FULL_REFRESH_EVERY;
     if (full) turnsSinceFullRefresh = 0;
     else      turnsSinceFullRefresh++;
@@ -1413,6 +2188,7 @@ void drawPageJpg(const uint8_t* data, int len) {
 
 // Small status text in the top-right corner (partial, fast refresh)
 void drawStatusBadge(const char* text) {
+    resetFont();
     M5.Display.setEpdMode(epd_fastest);
     M5.Display.fillRect(SCREEN_W - 150, 0, 150, 24, TFT_WHITE);
     M5.Display.setTextSize(2);
@@ -1543,14 +2319,23 @@ void backToLibrary() {
     syncProgress(curPage);  // blocking here is fine, we're changing screens
     cacheClear();
 
+    // Update our copy right away so the grid is correct before the refresh
+    if (bookCount == 0) loadLibraryFS();
+    int bi = findBook(curBookId);
+    if (bi >= 0) {
+        books[bi].page = curPage;
+        if (totalPages > 0) books[bi].total = totalPages;
+        books[bi].finished = totalPages > 0 && curPage >= totalPages - 1;
+        books[bi].lastRead = maxLastRead() + 1;   // most recent, without an RTC
+    }
+
     curBookId[0] = '\0';
     displayedPage = -1;
     waitingPage = -1;
     prefetchDone = true;
     progressSynced = true;
-    state = S_LIBRARY;
-    loadLibrary();
-    drawLibrary();
+    libPage = 0;
+    enterLibrary(true);
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -1560,11 +2345,9 @@ void backToLibrary() {
 // Input actions, shared by the normal loop and the wake-from-sleep path
 void onTap(int x, int y) {
     switch (state) {
-        case S_LIBRARY: {
-            int idx = bookFromY(y);
-            if (idx >= 0) openBook(idx);
+        case S_LIBRARY:
+            onLibraryTap(x, y);
             break;
-        }
         case S_READING:
             if      (x < ZONE_PREV) turnPage(-1);
             else if (x > ZONE_NEXT) turnPage(+1);
@@ -1606,6 +2389,59 @@ void handleButtons() {
     if (M5.BtnB.wasClicked() && debounce()) onBtnB();
 }
 
+#ifdef DEBUG_SERIAL_CMDS
+// Development aid (build with -DDEBUG_SERIAL_CMDS; also disables light sleep).
+// Commands over USB serial, one per line:
+//   tap X Y     simulate a tap         btn a|b|c   simulate a side button
+//   shot        dump the screen: "SHOT w h", then "R<y> <row>" per row as
+//               4-bit hex digits ("W" = all-white row), then "ENDSHOT"
+void debugScreenshot() {
+    M5.Display.waitDisplay();
+    static lgfx::rgb888_t line[SCREEN_W];
+    static char out[SCREEN_W + 1];
+    Serial.printf("SHOT %d %d\n", SCREEN_W, SCREEN_H);
+    for (int y = 0; y < SCREEN_H; y++) {
+        M5.Display.readRect(0, y, SCREEN_W, 1, line);
+        bool white = true;
+        for (int x = 0; x < SCREEN_W; x++) {
+            int g = ((line[x].r * 30 + line[x].g * 59 + line[x].b * 11) / 100) >> 4;
+            out[x] = "0123456789abcdef"[g];
+            if (g != 15) white = false;
+        }
+        out[SCREEN_W] = '\0';
+        Serial.printf("R%d %s\n", y, white ? "W" : out);
+    }
+    Serial.println("ENDSHOT");
+}
+
+void debugSerialCommands() {
+    static char buf[32];
+    static int n = 0;
+    while (Serial.available()) {
+        char ch = Serial.read();
+        if (ch != '\n' && ch != '\r') {
+            if (n < (int)sizeof(buf) - 1) buf[n++] = ch;
+            continue;
+        }
+        buf[n] = '\0';
+        n = 0;
+        if (!buf[0]) continue;
+        lastActivity = lastInput = millis();
+        int x, y;
+        char b;
+        if (sscanf(buf, "tap %d %d", &x, &y) == 2) {
+            Serial.printf("DBG tap %d %d\n", x, y);
+            onTap(x, y);
+        } else if (sscanf(buf, "btn %c", &b) == 1) {
+            Serial.printf("DBG btn %c\n", b);
+            if (b == 'a') onBtnA(); else if (b == 'b') onBtnB(); else if (b == 'c') onBtnC();
+        } else if (strcmp(buf, "shot") == 0) {
+            debugScreenshot();
+        }
+    }
+}
+#endif
+
 // ═══════════════════════════════════════════════════════════
 //  SETUP & LOOP
 // ═══════════════════════════════════════════════════════════
@@ -1622,14 +2458,15 @@ void setup() {
 
     Serial.begin(115200);
     Serial.println("\n=== M5Paper E-Reader v2 ===");
+
     Serial.printf("Heap: %d  PSRAM: %d\n", ESP.getFreeHeap(), ESP.getFreePsram());
 
     initCache();
-    initThumbs();
 
     if (!LittleFS.begin(true)) {
         Serial.println("LittleFS: mount failed");
     }
+    initLibrary();
 
     // Check if restoring from shutdown
     RestoreData rd = getRestoreData();
@@ -1694,12 +2531,12 @@ void setup() {
             startPrefetch();
         } else {
             Serial.printf("Restore failed: %s\n", err.msg);
-            showMessage("Loading library...");
-            if (loadLibrary(&err) && bookCount > 0) {
-                state = S_LIBRARY;
-                drawLibrary();
+            if (loadLibraryFS() && bookCount > 0) {
+                enterLibrary(true);
             } else {
-                enterLibraryError(err);
+                showMessage("Loading library...");
+                if (loadLibrary(&err) && bookCount > 0) enterLibrary(false);
+                else                                   enterLibraryError(err);
             }
         }
 
@@ -1708,7 +2545,13 @@ void setup() {
         return;
     }
 
-    // Normal boot flow
+    // Normal boot: show the saved library at once, refresh in the background
+    if (loadLibraryFS() && bookCount > 0) {
+        enterLibrary(true);
+        return;
+    }
+
+    // First boot (nothing saved yet)
     showMessage("Connecting to WiFi...", WIFI_SSID);
     if (!connectWiFi()) {
         enterWifiError();
@@ -1721,26 +2564,27 @@ void setup() {
         enterLibraryError(err);
         return;
     }
-
-    lastActivity = millis();
-    state = S_LIBRARY;
-    drawLibrary();
+    enterLibrary(false);
 }
 
 void loop() {
     M5.update();
+#ifdef DEBUG_SERIAL_CMDS
+    debugSerialCommands();
+#endif
 
     // One retry attempt; on failure enterError() schedules the next one
     if (state == S_BOOT) {
         drawStatusBadge("Retrying...");
         NetErr err;
-        if (!connectWiFi()) {
-            enterWifiError();
-        } else if (loadLibrary(&err) && bookCount > 0) {
+        if (loadLibrary(&err) && bookCount > 0) {
             clearErrorBackoff();
-            state = S_LIBRARY;
-            lastActivity = millis();
-            drawLibrary();
+            enterLibrary(false);
+        } else if (bookCount > 0) {
+            // Server unreachable but we have the saved library: browse offline
+            clearErrorBackoff();
+            libOffline = true;
+            enterLibrary(false);
         } else {
             enterLibraryError(err);
         }
@@ -1761,13 +2605,20 @@ void loop() {
     handleButtons();
 
     // Waiting for a retry: sleep until it's due (or the user taps)
+#ifdef DEBUG_SERIAL_CMDS
+    if (false) {
+#else
     if (state == S_ERROR && millis() - lastInput > 2000) {
+#endif
         enterErrorSleep();
         return;
     }
 
     // Apply the prefetch worker's drift check (after offline restore)
     applyDriftResult();
+
+    // Library list / covers downloaded by the worker
+    pollLibrary();
 
     // A page that failed to load has since been prefetched: show it
     if (state == S_READING && waitingPage >= 0 && cacheHas(waitingPage)) {
@@ -1790,12 +2641,14 @@ void loop() {
     }
 
     // Light sleep: idle 10s AND (not reading OR both flags done OR force at 30s)
+#ifndef DEBUG_SERIAL_CMDS
     if (state != S_ERROR && millis() - lastActivity > IDLE_SLEEP_MS) {
         if (state != S_READING || (prefetchDone && progressSynced)
             || millis() - lastActivity > 30000) {
             enterLightSleep();
         }
     }
+#endif
 
     delay(10);
 }
