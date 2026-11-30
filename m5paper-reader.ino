@@ -82,6 +82,7 @@ const int   SERVER_PORT = CFG_SERVER_PORT;
 #define COVER_DIR       "/covers"
 #define COVER_RAM_MAX   45              // covers kept in PSRAM (~5 screens)
 #define COVER_WANT_MAX  18              // covers queued for download (2 screens)
+#define COVER_BATCH_MAX_MS 1500         // show the covers we have if the rest are slow
 #define FS_MIN_FREE     (256 * 1024)    // stop caching covers below this much free flash
 #define LIB_REFRESH_MS  (5UL * 60 * 1000)
 
@@ -184,6 +185,8 @@ struct Book {
     int      coverLen;
     uint32_t coverUsed;     // LRU tick
     bool     coverFailed;   // server has no cover / download failed
+    bool     coverUnsaved;  // downloaded but not written to flash yet
+    LGFX_Sprite* coverPix;  // cover decoded to greyscale, ready to draw
 };
 
 enum SortKey    { SORT_RECENT, SORT_ADDED, SORT_TITLE, SORT_AUTHOR, SORT_PUBLISHED, SORT_PROGRESS, SORT_COUNT };
@@ -374,6 +377,10 @@ SemaphoreHandle_t coverWantMutex;
 char coverWant[COVER_WANT_MAX][40];
 int  coverWantCount = 0;
 int  coverWantNext = 0;
+// Covers drawn into the panel's framebuffer but not refreshed yet; they're
+// shown together in one refresh (see flushCovers)
+bool coverRefreshPending = false;
+unsigned long coverPendingSince = 0;
 
 char  curBookId[40]     = {};
 char  curBookTitle[128] = {};
@@ -729,6 +736,8 @@ void enterLibraryError(const NetErr& err) {
 //  NETWORK
 // ═══════════════════════════════════════════════════════════
 
+WiFiClient netClient;   // kept open between requests (see httpGetToPsramLocked)
+
 void netLock()   { xSemaphoreTakeRecursive(netMutex, portMAX_DELAY); }
 void netUnlock() { xSemaphoreGiveRecursive(netMutex); }
 
@@ -746,16 +755,20 @@ bool connectWiFi() {
 bool connectWiFiLocked() {
     if (wifiConnected()) return true;
     WiFi.mode(WIFI_STA);
+    // No modem power save: it adds ~100-200 ms latency to every request.
+    // The radio is switched off entirely whenever the reader sleeps.
+    WiFi.setSleep(false);
     WiFi.setAutoReconnect(true);
     WiFi.begin(WIFI_SSID, WIFI_PASS);
     Serial.printf("WiFi: connecting to %s ", WIFI_SSID);
-    for (int i = 0; i < 40 && !wifiConnected(); i++) {
-        delay(500);
-        Serial.print(".");
+    for (int i = 0; i < 400 && !wifiConnected(); i++) {   // up to 20 s
+        delay(50);
+        if (i % 10 == 9) Serial.print(".");
     }
     Serial.println();
     if (wifiConnected()) {
-        Serial.printf("WiFi: %s\n", WiFi.localIP().toString().c_str());
+        Serial.printf("WiFi: %s (RSSI %d dBm, channel %d)\n", WiFi.localIP().toString().c_str(),
+                      (int)WiFi.RSSI(), (int)WiFi.channel());
         return true;
     }
     return false;
@@ -770,6 +783,7 @@ bool ensureWiFi() {
 // Turn the radio off. Waits for any in-flight request to finish first.
 void shutdownWiFi() {
     netLock();
+    netClient.stop();
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
     esp_wifi_stop();
@@ -851,22 +865,35 @@ uint8_t* httpGetToPsramLocked(const String& url, uint32_t timeoutMs, int* outLen
         return nullptr;
     }
 
-    HTTPClient http;
-    http.begin(url);
+    // One keep-alive connection to the book server, reused across requests
+    // (all HTTP goes through netLock, so there's only ever one user)
+    static HTTPClient http;
+    http.setReuse(true);
+    bool reused = netClient.connected();
+    http.begin(netClient, url);
     http.setTimeout(timeoutMs);
     int code = http.GET();
+    if (code < 0 && reused) {   // server closed the idle connection: retry once
+        http.end();
+        netClient.stop();
+        http.begin(netClient, url);
+        http.setTimeout(timeoutMs);
+        code = http.GET();
+    }
     if (code < 0) {
         String why = HTTPClient::errorToString(code);
         Serial.printf("HTTP: %s for %s\n", why.c_str(), url.c_str());
         netErrSet(err, "Can't reach server %s:%d (%s)", SERVER_HOST, SERVER_PORT, why.c_str());
         if (err) err->code = -1;
         http.end();
+        netClient.stop();
         return nullptr;
     }
     if (code != 200) {
         describeHttpError(http, code, url, err);
         if (err) err->code = code;
         http.end();
+        netClient.stop();   // body may be unread: don't reuse the connection
         return nullptr;
     }
 
@@ -883,6 +910,7 @@ uint8_t* httpGetToPsramLocked(const String& url, uint32_t timeoutMs, int* outLen
                       url.c_str(), (unsigned)sink.len, size, sink.failed ? ", out of memory" : "");
         netErrSet(err, sink.failed ? "Out of memory downloading response"
                                    : "Download interrupted");
+        netClient.stop();   // connection is in an unknown state
         free(sink.buf);
         return nullptr;
     }
@@ -1473,10 +1501,16 @@ bool parseLibrary(const uint8_t* body, int len) {
             k.coverLen = books[old].coverLen;
             k.coverUsed = books[old].coverUsed;
             k.coverFailed = books[old].coverFailed;
+            k.coverUnsaved = books[old].coverUnsaved;
+            k.coverPix = books[old].coverPix;
             books[old].cover = nullptr;
+            books[old].coverPix = nullptr;
         }
     }
-    for (int i = 0; i < bookCount; i++) free(books[i].cover);
+    for (int i = 0; i < bookCount; i++) {
+        free(books[i].cover);
+        freeCoverPix(i);
+    }
     free(books);
     books = nb;
     bookCount = cnt;
@@ -1544,9 +1578,7 @@ String coverPath(const char* id) {
 }
 
 bool loadCoverFS(int bi) {
-    String p = coverPath(books[bi].id);
-    if (!LittleFS.exists(p)) return false;
-    File f = LittleFS.open(p, "r");
+    File f = LittleFS.open(coverPath(books[bi].id), "r");
     if (!f) return false;
     int len = f.size();
     uint8_t* buf = len > 0 ? (uint8_t*)ps_malloc(len) : nullptr;
@@ -1582,6 +1614,28 @@ void cleanupCoversFS() {
     for (int i = 0; i < n; i++) LittleFS.remove(String(COVER_DIR "/") + stale[i]);
 }
 
+// Decoded covers: decoding the JPEG is ~2/3 of the cost of drawing one, so
+// covers for the current and next screen are kept decoded (29 KB each)
+// and the next screen's are prepared while the panel is refreshing.
+void freeCoverPix(int bi) {
+    delete books[bi].coverPix;
+    books[bi].coverPix = nullptr;
+}
+
+bool decodeCoverPix(int bi) {
+    Book& b = books[bi];
+    if (b.coverPix) return true;
+    if (!b.cover) return false;
+    LGFX_Sprite* sp = new LGFX_Sprite();
+    sp->setPsram(true);
+    sp->setColorDepth(lgfx::grayscale_8bit);
+    if (!sp->createSprite(CELL_W, COVER_H)) { delete sp; return false; }
+    sp->fillSprite(TFT_WHITE);
+    sp->drawJpg(b.cover, b.coverLen, 0, 0, CELL_W, COVER_H, 0, 0, 1.0f, 0.0f, datum_t::middle_center);
+    b.coverPix = sp;
+    return true;
+}
+
 // Make sure a book's cover is in RAM if we have it anywhere locally
 bool ensureCover(int bi) {
     if (books[bi].cover) return true;
@@ -1607,7 +1661,10 @@ void evictCovers() {
             if (victim < 0 || books[i].coverUsed < books[victim].coverUsed) victim = i;
         }
         if (victim < 0) break;
+        if (books[victim].coverUnsaved) saveCoverFS(victim);
+        books[victim].coverUnsaved = false;
         free(books[victim].cover);
+        freeCoverPix(victim);
         books[victim].cover = nullptr;
         books[victim].coverLen = 0;
         inRam--;
@@ -1616,13 +1673,24 @@ void evictCovers() {
 
 // Tell the worker which covers to download: this screen first, then the next
 void setCoverWants() {
+    // Keep decoded covers only for the previous, current and next screens
+    int keepFrom = max(0, (libPage - 1) * GRID_PER_PAGE);
+    int keepTo   = min(viewCount, (libPage + 2) * GRID_PER_PAGE);
+    for (int v = 0; v < viewCount; v++) {
+        if ((v < keepFrom || v >= keepTo) && books[view[v]].coverPix) freeCoverPix(view[v]);
+    }
+    for (int i = 0; i < bookCount; i++) {   // books filtered out of the view
+        if (books[i].coverPix && !passesFilter(books[i])) freeCoverPix(i);
+    }
+
     xSemaphoreTake(coverWantMutex, portMAX_DELAY);
     coverWantCount = 0;
     coverWantNext = 0;
     for (int v = libPage * GRID_PER_PAGE;
          v < min(viewCount, (libPage + 2) * GRID_PER_PAGE) && coverWantCount < COVER_WANT_MAX; v++) {
         int bi = view[v];
-        if (books[bi].coverFailed || ensureCover(bi)) continue;
+        if (books[bi].coverFailed) continue;
+        if (ensureCover(bi)) { decodeCoverPix(bi); continue; }
         strlcpy(coverWant[coverWantCount++], books[bi].id, sizeof(coverWant[0]));
     }
     bool any = coverWantCount > 0;
@@ -1696,11 +1764,15 @@ void drawLibHeader() {
 void drawCellCover(int slot, int bi) {
     int x = cellX(slot), y = cellY(slot);
     Book& b = books[bi];
-    M5.Display.fillRect(x, y, CELL_W, COVER_H, TFT_WHITE);
     if (b.cover) {
         b.coverUsed = ++coverTick;
-        M5.Display.drawJpg(b.cover, b.coverLen, x, y, CELL_W, COVER_H, 0, 0,
-                           1.0f, 0.0f, datum_t::middle_center);
+        if (decodeCoverPix(bi)) {
+            b.coverPix->pushSprite(&M5.Display, x, y);
+        } else {   // out of memory: draw straight from the JPEG
+            M5.Display.fillRect(x, y, CELL_W, COVER_H, TFT_WHITE);
+            M5.Display.drawJpg(b.cover, b.coverLen, x, y, CELL_W, COVER_H, 0, 0,
+                               1.0f, 0.0f, datum_t::middle_center);
+        }
     } else {
         M5.Display.fillRect(x, y, CELL_W, COVER_H, TFT_LIGHTGREY);
     }
@@ -1835,6 +1907,7 @@ void drawLibrary() {
     }
     drawLibFooter();
     M5.Display.display();
+    coverRefreshPending = false;   // this refresh showed them
     libDrawnSig = visibleSignature();
 }
 
@@ -2021,22 +2094,52 @@ void onLibraryList(LibListMsg& m) {
     }
 }
 
+bool visibleCoversReady() {
+    for (int s = 0; s < GRID_PER_PAGE; s++) {
+        int v = libPage * GRID_PER_PAGE + s;
+        if (v < viewCount && !books[view[v]].cover && !books[view[v]].coverFailed) return false;
+    }
+    return true;
+}
+
+// Write one downloaded cover to flash. Done from the main loop once the
+// covers on screen have been shown, so flash writes don't delay them.
+void saveOneCover() {
+    for (int i = 0; i < bookCount; i++) {
+        if (books[i].coverUnsaved && books[i].cover) {
+            saveCoverFS(i);
+            books[i].coverUnsaved = false;
+            return;
+        }
+    }
+}
+
+void flushCovers() {
+    if (!coverRefreshPending) return;
+    if (state != S_LIBRARY || menuOpen) { coverRefreshPending = false; return; }
+    if (!visibleCoversReady() && millis() - coverPendingSince < COVER_BATCH_MAX_MS) return;
+    M5.Display.setEpdMode(epd_quality);
+    M5.Display.display();
+    coverRefreshPending = false;
+}
+
 void onCover(CoverMsg& c) {
     int bi = findBook(c.id);
     if (bi < 0) { free(c.data); return; }
     if (!c.data) { books[bi].coverFailed = true; return; }
     free(books[bi].cover);
+    freeCoverPix(bi);
     books[bi].cover = c.data;
     books[bi].coverLen = c.len;
-    saveCoverFS(bi);
+    books[bi].coverUnsaved = true;   // written to flash later (saveOneCover)
     if (state == S_LIBRARY && !menuOpen) {
         for (int s = 0; s < GRID_PER_PAGE; s++) {
             int v = libPage * GRID_PER_PAGE + s;
             if (v < viewCount && view[v] == bi) {
                 resetFont();
-                M5.Display.setEpdMode(epd_quality);
                 drawCellCover(s, bi);
-                M5.Display.display();
+                if (!coverRefreshPending) coverPendingSince = millis();
+                coverRefreshPending = true;
                 break;
             }
         }
@@ -2049,6 +2152,8 @@ void pollLibrary() {
     while (xQueueReceive(libListQueue, &m, 0) == pdTRUE) onLibraryList(m);
     CoverMsg c;
     while (xQueueReceive(coverQueue, &c, 0) == pdTRUE) onCover(c);
+    flushCovers();
+    if (!coverRefreshPending) saveOneCover();
 }
 
 void initLibrary() {
@@ -2442,9 +2547,42 @@ void debugSerialCommands() {
 //  SETUP & LOOP
 // ═══════════════════════════════════════════════════════════
 
+// Boot: flash work (mount, saved library, first screen's covers) runs on the
+// other core while M5.begin() waits ~1 s for the e-ink controller to power up
+SemaphoreHandle_t bootLoadDone;
+bool bootFsOk = false;
+bool bootLibOk = false;
+
+void bootLoadTask(void*) {
+    bootFsOk = LittleFS.begin(true);
+    initLibrary();
+    bootLibOk = bootFsOk && loadLibraryFS() && bookCount > 0;
+    if (bootLibOk) {
+        for (int v = 0; v < min(viewCount, GRID_PER_PAGE); v++) {
+            if (ensureCover(view[v])) decodeCoverPix(view[v]);
+        }
+    }
+    xSemaphoreGive(bootLoadDone);
+    vTaskDelete(nullptr);
+}
+
 void setup() {
+    bootLoadDone = xSemaphoreCreateBinary();
+    xTaskCreatePinnedToCore(bootLoadTask, "bootload", 12288, nullptr, 1, nullptr, 0);
+
     auto cfg = M5.config();
+    // Faster boot: skip the full-screen clear (the first screen drawn
+    // covers it anyway) and the probes for hardware the M5Paper doesn't have
+    cfg.clear_display = false;
+    cfg.external_display_value = 0;
+    cfg.internal_imu = false;
+    cfg.internal_mic = false;
+    cfg.internal_spk = false;
     M5.begin(cfg);
+    // M5GFX refreshes the e-ink after every single draw call by default
+    // (a fillRect, a drawJpg, each drawString...), each costing a full
+    // panel update. Every screen here ends with an explicit display().
+    M5.Display.setAutoDisplay(false);
 
     M5.Display.setRotation(0);
     M5.Display.setEpdMode(epd_quality);
@@ -2458,10 +2596,9 @@ void setup() {
 
     initCache();
 
-    if (!LittleFS.begin(true)) {
-        Serial.println("LittleFS: mount failed");
-    }
-    initLibrary();
+    xSemaphoreTake(bootLoadDone, portMAX_DELAY);
+    if (!bootFsOk) Serial.println("LittleFS: mount failed");
+    Serial.printf("FS: library %s (%d books)\n", bootLibOk ? "loaded" : "not available", bookCount);
 
     // Check if restoring from shutdown
     RestoreData rd = getRestoreData();
@@ -2526,7 +2663,7 @@ void setup() {
             startPrefetch();
         } else {
             Serial.printf("Restore failed: %s\n", err.msg);
-            if (loadLibraryFS() && bookCount > 0) {
+            if (bootLibOk) {
                 enterLibrary(true);
             } else {
                 showMessage("Loading library...");
@@ -2541,7 +2678,7 @@ void setup() {
     }
 
     // Normal boot: show the saved library at once, refresh in the background
-    if (loadLibraryFS() && bookCount > 0) {
+    if (bootLibOk) {
         enterLibrary(true);
         return;
     }
