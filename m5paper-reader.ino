@@ -365,29 +365,80 @@ void clearNVSBook() {
     prefs.end();
 }
 
-// Persist current page JPEG to flash for instant restore
+// The flash copy of the current page is tagged (in NVS) with the book id
+// and page it shows, so a restore can never show a page from elsewhere.
+#define PAGE_FILE     "/page.jpg"
+#define PAGE_TMP_FILE "/page.tmp"
+
+void clearPageFS() {
+    LittleFS.remove(PAGE_FILE);
+    LittleFS.remove(PAGE_TMP_FILE);
+    Preferences prefs;
+    prefs.begin("reader", false);
+    prefs.remove("jpgBook");
+    prefs.remove("jpgPage");
+    prefs.end();
+}
+
+// Persist current page JPEG to flash for instant restore. On any failure
+// the old file is removed rather than left behind.
 void savePageToFS() {
     uint8_t* data = nullptr;
     int len = 0;
     if (!cacheAcquire(curPage, &data, &len)) {
-        Serial.println("FS: no cached page to save");
+        Serial.println("FS: no cached page to save, clearing old one");
+        clearPageFS();
         return;
     }
-    File f = LittleFS.open("/page.jpg", "w");
+    // Write to a temp file, then rename, so a half-written file is never used
+    File f = LittleFS.open(PAGE_TMP_FILE, "w");
     if (!f) {
         cacheRelease(data);
-        Serial.println("FS: failed to open /page.jpg for writing");
+        Serial.println("FS: failed to open " PAGE_TMP_FILE " for writing");
+        clearPageFS();
         return;
     }
     size_t written = f.write(data, len);
     f.close();
     cacheRelease(data);
-    Serial.printf("FS: saved page JPEG (%d bytes)\n", written);
+
+    if ((int)written != len) {
+        Serial.printf("FS: short write (%u of %d bytes)\n", (unsigned)written, len);
+        clearPageFS();
+        return;
+    }
+    LittleFS.remove(PAGE_FILE);
+    if (!LittleFS.rename(PAGE_TMP_FILE, PAGE_FILE)) {
+        Serial.println("FS: rename failed");
+        clearPageFS();
+        return;
+    }
+
+    Preferences prefs;
+    prefs.begin("reader", false);
+    prefs.putString("jpgBook", curBookId);
+    prefs.putInt("jpgPage", curPage);
+    prefs.end();
+    Serial.printf("FS: saved page %d JPEG (%d bytes)\n", curPage, len);
 }
 
-// Load cached JPEG from flash into PSRAM. Caller must free the returned pointer.
-uint8_t* loadPageFromFS(int* outLen) {
-    File f = LittleFS.open("/page.jpg", "r");
+// Load the flash copy of `page` of `bookId` into PSRAM. Returns nullptr if
+// there is none, or it's tagged as a different book/page.
+// Caller must free the returned pointer.
+uint8_t* loadPageFromFS(const char* bookId, int page, int* outLen) {
+    char jpgBook[40] = {};
+    Preferences prefs;
+    prefs.begin("reader", true);
+    prefs.getString("jpgBook", jpgBook, sizeof(jpgBook));
+    int jpgPage = prefs.getInt("jpgPage", -1);
+    prefs.end();
+    if (strcmp(jpgBook, bookId) != 0 || jpgPage != page) {
+        Serial.printf("FS: cached page is for %s/%d, want %s/%d, ignoring\n",
+                      jpgBook[0] ? jpgBook : "(none)", jpgPage, bookId, page);
+        return nullptr;
+    }
+
+    File f = LittleFS.open(PAGE_FILE, "r");
     if (!f) {
         Serial.println("FS: no cached page file");
         return nullptr;
@@ -400,7 +451,7 @@ uint8_t* loadPageFromFS(int* outLen) {
     f.close();
     if (got != size) { free(buf); return nullptr; }
     *outLen = size;
-    Serial.printf("FS: loaded page JPEG (%d bytes)\n", size);
+    Serial.printf("FS: loaded page %d JPEG (%d bytes)\n", page, size);
     return buf;
 }
 
@@ -1447,7 +1498,7 @@ void setup() {
 
         // Try instant offline restore from cached page JPEG
         int jpegLen = 0;
-        uint8_t* jpegData = loadPageFromFS(&jpegLen);
+        uint8_t* jpegData = loadPageFromFS(rd.bookId, rd.curPage, &jpegLen);
 
         if (jpegData) {
             // Populate state from NVS — no WiFi or server needed
