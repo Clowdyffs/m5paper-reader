@@ -28,6 +28,8 @@
 #include <LittleFS.h>
 #include <algorithm>
 #include <miniz.h>          // ESP32 ROM inflate (tinfl)
+#include <esp_netif_net_stack.h>
+#include <lwip/dhcp.h>
 
 // ═══════════════════════════════════════════════════════════
 //  CONFIG
@@ -125,16 +127,13 @@ volatile bool progressSynced = true;   // current page synced to server
 volatile bool syncNeeded = false;      // signal prefetch worker to sync
 volatile int  syncPage   = -1;         // page number to sync
 
-// WiFi power management
-volatile bool wifiNeeded = false;
-
 // Server sync after offline restore
 volatile bool serverCheckNeeded = false;
 volatile int  lastSyncedPage = -1;     // last page the server confirmed for the open book
 bool trustServerPage = false;          // drift check may move us to the server's page
 
 // Serializes all WiFi + HTTP use between the main loop and the prefetch
-// worker (recursive: httpGetToPsram -> ensureWiFi -> connectWiFi nest).
+// worker (recursive: httpGetToPsram -> connectWiFi nest).
 SemaphoreHandle_t netMutex;
 
 // ═══════════════════════════════════════════════════════════
@@ -748,7 +747,7 @@ void enterLibraryError(const NetErr& err) {
 
 WiFiClient netClient;   // kept open between requests (see httpSendLocked)
 
-// Every request is bounded (WiFi connect 20 s, HTTP connect/header/body
+// Every request is bounded (WiFi connect 10 s, HTTP connect/header/body
 // timeouts), so the lock is never legitimately held this long. If it is,
 // the holder is wedged: rather than freeze for good, save the reading
 // position and restart (boot restores it).
@@ -772,6 +771,125 @@ bool wifiConnected() {
     return WiFi.status() == WL_CONNECTED;
 }
 
+// ── WiFi diagnostics: why it drops, how long connecting takes ──
+volatile unsigned long wifiAssocAt = 0;   // millis() of the last association
+volatile bool wifiNoAp = false;            // the driver couldn't find the AP
+
+void onWiFiEvent(arduino_event_id_t event, arduino_event_info_t info) {
+    if (event == ARDUINO_EVENT_WIFI_STA_CONNECTED) {
+        wifiAssocAt = millis();
+    } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+        uint8_t reason = info.wifi_sta_disconnected.reason;
+        if (reason == WIFI_REASON_ASSOC_LEAVE) return;   // we disconnected
+        if (reason == WIFI_REASON_NO_AP_FOUND) wifiNoAp = true;
+        // While the AP is unreachable the driver retries every few seconds:
+        // log a repeated reason at most every 10 s
+        static uint8_t lastReason = 0;
+        static unsigned long lastAt = 0;
+        if (reason == lastReason && millis() - lastAt < 10000) return;
+        lastReason = reason;
+        lastAt = millis();
+        Serial.printf("WiFi: disconnected, reason %u (%s), RSSI %d dBm\n", reason,
+                      WiFi.STA.disconnectReasonName((wifi_err_reason_t)reason),
+                      (int)info.wifi_sta_disconnected.rssi);
+    }
+}
+
+// ── Connecting ────────────────────────────────────────────
+// Measured here (Nov 2026): associating takes ~0.1-0.2 s and DHCP ~1.5 s of
+// a ~1.7 s connect, and the radio goes off at every light sleep. So:
+//  - reconnects reuse the DHCP lease while it's valid (until its renewal
+//    time), as a static address: no DHCP after a wake
+//  - the AP's channel and BSSID are remembered (also across power-off), so
+//    connecting skips the scan; if that AP doesn't answer, a scan of all
+//    channels picks the strongest one
+//  - after a failed connect the worker fails fast for a while, instead of
+//    every background request holding the net lock for a full connect try
+//  - a request that can't connect or stalls on a "connected" link forces a
+//    reconnect: the driver can take a long time to notice a lost AP
+#define WIFI_CONNECT_MS        10000   // give up connecting after this
+#define WIFI_SAVED_AP_MS        1200   // saved AP not associated by now: scan
+#define WIFI_COOLDOWN_MS       30000   // worker doesn't retry a failed connect sooner
+#define WIFI_RECONNECT_GAP_MS  15000   // at most one forced reconnect per this
+#define WIFI_WEAK_RSSI           -80   // weaker: look for a better AP next time
+#define WIFI_LEASE_MAX_S       43200   // reuse a lease for at most 12 h
+
+// Saved AP (NVS "wifiCh" / "wifiBssid"); channel 0 = none
+int32_t wifiApChannel = 0;
+uint8_t wifiApBssid[6] = {};
+
+// DHCP lease reused on reconnects
+struct WifiLease {
+    bool          valid;
+    uint32_t      ip, gw, mask, dns;
+    unsigned long gotAt;     // millis() when DHCP gave it
+    unsigned long reuseMs;   // reusable until gotAt + reuseMs (its renewal time)
+};
+WifiLease wifiLease = {};
+
+// All of these are guarded by the net lock
+unsigned long wifiFailedAt = 0;      // last failed connect (0 = none)
+unsigned long wifiForcedAt = 0;      // last forced reconnect
+bool          wifiLinkSuspect = false;   // a request on this link timed out
+
+void loadWifiAp() {
+    Preferences prefs;
+    prefs.begin("reader", true);
+    if (prefs.isKey("wifiBssid") && prefs.getBytes("wifiBssid", wifiApBssid, 6) == 6)
+        wifiApChannel = prefs.getInt("wifiCh", 0);
+    prefs.end();
+}
+
+void saveWifiAp(int32_t channel, const uint8_t* bssid) {
+    if (channel == wifiApChannel && memcmp(bssid, wifiApBssid, 6) == 0) return;
+    wifiApChannel = channel;
+    memcpy(wifiApBssid, bssid, 6);
+    Preferences prefs;
+    prefs.begin("reader", false);
+    prefs.putInt("wifiCh", channel);
+    prefs.putBytes("wifiBssid", bssid, 6);
+    prefs.end();
+}
+
+bool wifiLeaseUsable() {
+    return wifiLease.valid && millis() - wifiLease.gotAt < wifiLease.reuseMs;
+}
+
+// Remember the lease DHCP just gave us
+void recordWifiLease() {
+    wifiLease.valid = false;
+    auto* nif = (struct netif*)esp_netif_get_netif_impl(WiFi.STA.netif());
+    struct dhcp* d = nif ? netif_dhcp_data(nif) : nullptr;
+    uint32_t renewS = d ? d->offered_t1_renew : 0;
+    if (renewS == 0) return;   // unknown: don't reuse it
+    wifiLease.ip      = (uint32_t)WiFi.localIP();
+    wifiLease.gw      = (uint32_t)WiFi.gatewayIP();
+    wifiLease.mask    = (uint32_t)WiFi.subnetMask();
+    wifiLease.dns     = (uint32_t)WiFi.dnsIP(0);
+    wifiLease.gotAt   = millis();
+    wifiLease.reuseMs = std::min<uint32_t>(renewS, WIFI_LEASE_MAX_S) * 1000UL;
+    wifiLease.valid   = wifiLease.ip != 0;
+}
+
+// A request on the current link failed in a way that suggests the link is
+// dead (connect timed out, body stalled): reconnect before the next one
+void wifiMarkSuspect() {
+    wifiLinkSuspect = true;
+}
+
+// Start connecting: to the saved AP (fast scan, which stops at the first
+// match: ~0.1 s), or scan every channel for the strongest AP (~2.5 s)
+void wifiBegin(bool savedAp) {
+    wifiNoAp = false;
+    if (savedAp) {
+        WiFi.setScanMethod(WIFI_FAST_SCAN);
+        WiFi.begin(WIFI_SSID, WIFI_PASS, wifiApChannel, wifiApBssid);
+    } else {
+        WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+        WiFi.begin(WIFI_SSID, WIFI_PASS);
+    }
+}
+
 bool connectWiFi() {
     netLock();
     bool ok = connectWiFiLocked();
@@ -780,31 +898,78 @@ bool connectWiFi() {
 }
 
 bool connectWiFiLocked() {
-    if (wifiConnected()) return true;
+    if (wifiConnected()) {
+        if (!wifiLinkSuspect) return true;
+        wifiLinkSuspect = false;
+        if (wifiForcedAt && millis() - wifiForcedAt < WIFI_RECONNECT_GAP_MS) return true;
+        wifiForcedAt = millis();
+        Serial.println("WiFi: link looks dead, reconnecting");
+        netClient.stop();
+        WiFi.disconnect();
+        for (int i = 0; i < 50 && wifiConnected(); i++) delay(10);
+        wifiLease.valid = false;   // in case the reused address is the problem
+    }
+    wifiLinkSuspect = false;
+
+    // The worker doesn't retry right after a failure: each try holds the net
+    // lock, and so the main loop's page loads, for up to WIFI_CONNECT_MS
+    if (wifiFailedAt && millis() - wifiFailedAt < WIFI_COOLDOWN_MS
+        && xTaskGetCurrentTaskHandle() != mainTask) {
+        return false;
+    }
+
     WiFi.mode(WIFI_STA);
     // No modem power save: it adds ~100-200 ms latency to every request.
     // The radio is switched off entirely whenever the reader sleeps.
     WiFi.setSleep(false);
-    WiFi.setAutoReconnect(true);
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
-    Serial.printf("WiFi: connecting to %s ", WIFI_SSID);
-    for (int i = 0; i < 400 && !wifiConnected(); i++) {   // up to 20 s
-        delay(50);
-        if (i % 10 == 9) Serial.print(".");
-    }
-    Serial.println();
-    if (wifiConnected()) {
-        Serial.printf("WiFi: %s (RSSI %d dBm, channel %d)\n", WiFi.localIP().toString().c_str(),
-                      (int)WiFi.RSSI(), (int)WiFi.channel());
-        return true;
-    }
-    return false;
-}
+    // We reconnect on demand (the next request); the driver's own retries
+    // would race with that
+    WiFi.setAutoReconnect(false);
+    WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+    esp_wifi_disconnect();   // end any attempt still running
 
-// Lazy WiFi — connect only when needed
-bool ensureWiFi() {
-    wifiNeeded = true;
-    return connectWiFi();
+    bool reuseLease = wifiLeaseUsable();
+    if (reuseLease) {
+        WiFi.config(IPAddress(wifiLease.ip), IPAddress(wifiLease.gw),
+                    IPAddress(wifiLease.mask), IPAddress(wifiLease.dns));
+    } else {
+        WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE);   // DHCP
+    }
+
+    bool savedAp = wifiApChannel > 0;
+    unsigned long t0 = millis();
+    wifiAssocAt = 0;
+    wifiBegin(savedAp);
+    Serial.printf("WiFi: connecting to %s (%s%s)\n", WIFI_SSID,
+                  savedAp ? "saved AP" : "scanning", reuseLease ? ", reusing lease" : "");
+    while (!wifiConnected() && millis() - t0 < WIFI_CONNECT_MS) {
+        delay(10);
+        if (savedAp && !wifiAssocAt && (wifiNoAp || millis() - t0 > WIFI_SAVED_AP_MS)) {
+            Serial.println("WiFi: saved AP not answering, scanning");
+            savedAp = false;
+            wifiApChannel = 0;
+            esp_wifi_disconnect();
+            wifiBegin(false);
+        }
+    }
+
+    unsigned long t1 = millis(), assoc = wifiAssocAt;
+    if (!wifiConnected()) {
+        esp_wifi_disconnect();   // stop trying; the next connect starts clean
+        wifiFailedAt = t1 ? t1 : 1;
+        Serial.printf("WiFi: not connected after %lu ms\n", t1 - t0);
+        return false;
+    }
+    wifiFailedAt = 0;
+    if (!reuseLease) recordWifiLease();
+    int rssi = WiFi.RSSI();
+    if (rssi < WIFI_WEAK_RSSI) wifiApChannel = 0;   // scan for a better AP next time
+    else                       saveWifiAp(WiFi.channel(), WiFi.BSSID());
+    Serial.printf("WiFi: %s in %lu ms (associated %lu, IP %lu), RSSI %d dBm, "
+                  "channel %d, AP %s\n", WiFi.localIP().toString().c_str(), t1 - t0,
+                  assoc ? assoc - t0 : 0, assoc ? t1 - assoc : 0, rssi,
+                  (int)WiFi.channel(), WiFi.BSSIDstr().c_str());
+    return true;
 }
 
 // Turn the radio off. Waits for any in-flight request to finish first.
@@ -815,7 +980,6 @@ void shutdownWiFi() {
     WiFi.mode(WIFI_OFF);
     esp_wifi_stop();
     delay(10);  // let radio fully power down
-    wifiNeeded = false;
     Serial.println("WiFi: off");
     netUnlock();
 }
@@ -884,6 +1048,7 @@ public:
             if (!s->connected()) break;
             if (millis() - lastData > stallMs) {
                 Serial.printf("HTTP: body stalled at %u of %d bytes\n", (unsigned)len, size);
+                wifiMarkSuspect();
                 break;
             }
             delay(2);
@@ -936,20 +1101,25 @@ int httpSendLocked(const char* method, const String& url, uint32_t timeoutMs) {
     bool reused = netClient.connected();
     httpConn.begin(netClient, url);
     httpConn.setTimeout(timeoutMs);
+    uint32_t t0 = millis();
     int code = httpConn.sendRequest(method);
     if (code < 0 && reused) {   // server closed the idle connection: retry once
         httpConn.end();
         netClient.stop();
         httpConn.begin(netClient, url);
         httpConn.setTimeout(timeoutMs);
+        t0 = millis();
         code = httpConn.sendRequest(method);
     }
+    // A refused connection fails at once; one that times out means the
+    // packets aren't getting through (the server's host is down, or the link)
+    if (code == HTTPC_ERROR_CONNECTION_REFUSED && millis() - t0 > 2500) wifiMarkSuspect();
     return code;
 }
 
 uint8_t* httpGetToPsramLocked(const String& url, uint32_t timeoutMs, int* outLen,
                               NetErr* err) {
-    if (!ensureWiFi()) {
+    if (!connectWiFi()) {
         netErrWifi(err);
         return nullptr;
     }
@@ -1050,7 +1220,7 @@ bool syncProgress(int page) {
     if (state == S_ERROR || state == S_BOOT) return false;
     bool ok = false;
     netLock();
-    if (ensureWiFi()) {
+    if (connectWiFi()) {
         // On the page-download connection: no new TCP handshake per sync
         String url = bookUrl(curBookId) + "/progress?page=" + String(page);
         int code = httpSendLocked("POST", url, 5000);
@@ -2307,7 +2477,7 @@ bool openBook(int idx) {
     // panel finishes this update, and a full quality refresh is slow
     libToast("Opening...");
 
-    if (!ensureWiFi()) {
+    if (!connectWiFi()) {
         curBookId[0] = '\0';
         NetErr err;
         netErrWifi(&err);
@@ -2672,6 +2842,13 @@ void handleButtons() {
 //   off         (while reading) save the page and shut down, as when idle
 //   shot        dump the screen: "SHOT w h", then "R<y> <row>" per row as
 //               4-bit hex digits ("W" = all-white row), then "ENDSHOT"
+//   wifiscan    list the APs broadcasting our SSID (BSSID, channel, RSSI)
+//   wifioff     turn the radio off and resume, as around a light sleep
+//   wifion      connect, as on the first request after a wake
+//   wififorget  forget the saved AP and the DHCP lease (next connect scans)
+//   wififakeap  replace the saved AP with one that doesn't exist (RAM only)
+//   wifissid S  use SSID S until reboot (e.g. a missing one, to test failures)
+//   wifisuspect treat the link as dead, as after a stalled download
 void debugScreenshot() {
     M5.Display.waitDisplay();
     static lgfx::rgb888_t line[SCREEN_W];
@@ -2689,6 +2866,21 @@ void debugScreenshot() {
         Serial.printf("R%d %s\n", y, white ? "W" : out);
     }
     Serial.println("ENDSHOT");
+}
+
+void debugWifiScan() {
+    netLock();
+    if (WiFi.getMode() == WIFI_OFF) WiFi.mode(WIFI_STA);
+    int n = WiFi.scanNetworks(false, false, false, 300);
+    Serial.printf("WIFISCAN %d networks\n", n);
+    for (int i = 0; i < n; i++) {
+        if (WiFi.SSID(i) != WIFI_SSID) continue;
+        Serial.printf("  AP %s channel %d RSSI %d dBm%s\n", WiFi.BSSIDstr(i).c_str(),
+                      (int)WiFi.channel(i), (int)WiFi.RSSI(i),
+                      wifiConnected() && WiFi.BSSIDstr(i) == WiFi.BSSIDstr() ? " (connected)" : "");
+    }
+    WiFi.scanDelete();
+    netUnlock();
 }
 
 void debugSerialCommands() {
@@ -2716,6 +2908,30 @@ void debugSerialCommands() {
         } else if (strcmp(buf, "shot") == 0) {
             debugScreenshot();
             continue;
+        } else if (strcmp(buf, "wifiscan") == 0) {
+            debugWifiScan();
+        } else if (strcmp(buf, "wifioff") == 0) {
+            stopPrefetch();
+            shutdownWiFi();
+            if (state == S_READING) startPrefetch();   // as after a wake
+        } else if (strcmp(buf, "wifion") == 0) {
+            connectWiFi();
+        } else if (strcmp(buf, "wifisuspect") == 0) {
+            netLock();
+            wifiMarkSuspect();
+            netUnlock();
+        } else if (strcmp(buf, "wififakeap") == 0) {
+            static const uint8_t fake[6] = { 0x02, 0, 0, 0, 0, 0x01 };
+            memcpy(wifiApBssid, fake, 6);
+        } else if (strncmp(buf, "wifissid ", 9) == 0) {
+            static char ssid[33];
+            strlcpy(ssid, buf + 9, sizeof(ssid));
+            WIFI_SSID = ssid;
+            wifiApChannel = 0;
+            wifiLease.valid = false;
+        } else if (strcmp(buf, "wififorget") == 0) {
+            wifiApChannel = 0;
+            wifiLease.valid = false;
         } else if (strcmp(buf, "off") == 0 && state == S_READING) {
             enterShutdown();   // as after SHUTDOWN_MS idle: save the page, power off
         }
@@ -2779,6 +2995,9 @@ void setup() {
     Serial.printf("Heap: %u  PSRAM: %u\n", (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
 
     initCache();
+    WiFi.persistent(false);   // we pass the credentials every time: don't write them to flash
+    WiFi.onEvent(onWiFiEvent);
+    loadWifiAp();
 
     xSemaphoreTake(bootLoadDone, portMAX_DELAY);
     if (!bootFsOk) Serial.println("LittleFS: mount failed");

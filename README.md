@@ -16,6 +16,7 @@ E-reader firmware for [M5Paper](https://docs.m5stack.com/en/core/m5paper) (ESP32
 - Loading indicator on page cache misses
 - Reading progress sync to the server
 - Error screens that show the actual reason (WiFi, HTTP status + server message, bad response), with retry backoff and light sleep between retries
+- Fast WiFi reconnects after sleep (~0.1 s): remembers the access point and reuses the DHCP lease
 
 ## Hardware
 
