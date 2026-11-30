@@ -1445,6 +1445,34 @@ void configureGpioWake() {
     esp_sleep_enable_gpio_wakeup();
 }
 
+// Read the touch point that woke us straight from the GT911.
+// The GT911 latches its first frame (the touch-down) until the host clears
+// the status register. M5GFX's driver throws that frame away when it hasn't
+// polled for >128 ms (always true after a sleep) and waits for a fresh one,
+// which never comes if the finger has already lifted — so a quick tap was
+// lost and it took a second tap to turn the page.
+bool readWakeTouch(int* x, int* y) {
+    lgfx::ITouch* touch = M5.Display.touch();
+    if (!touch) return false;
+    auto cfg = touch->config();
+    static const uint8_t statusReg[] = { 0x81, 0x4E };
+    uint8_t buf[9];   // status byte + first point (track id, x, y, size, reserved)
+    if (!lgfx::i2c::transactionWriteRead(cfg.i2c_port, cfg.i2c_addr, statusReg, 2,
+                                         buf, sizeof(buf), cfg.freq).has_value()) {
+        return false;
+    }
+    if (!(buf[0] & 0x80) || (buf[0] & 0x0F) == 0) return false;   // no point latched
+    lgfx::touch_point_t tp;
+    tp.id   = buf[1];
+    tp.x    = buf[2] | (buf[3] << 8);
+    tp.y    = buf[4] | (buf[5] << 8);
+    tp.size = buf[6] | (buf[7] << 8);
+    M5.Display.convertRawXY(&tp, 1);   // panel coords -> screen (rotation)
+    *x = tp.x;
+    *y = tp.y;
+    return true;
+}
+
 // Process the input that woke the device from sleep
 void handleWakeInput() {
     // Small delay for GPIO to settle
@@ -1461,8 +1489,15 @@ void handleWakeInput() {
         Serial.println("Wake: BtnB");
         onBtnB();
     } else {
-        // Touch wake — GT911 INT fired. Poll touch point directly.
+        // Touch wake — GT911 INT fired. Use the latched touch-down frame.
         Serial.println("Wake: Touch");
+        int x, y;
+        if (readWakeTouch(&x, &y)) {
+            Serial.printf("Wake touch: (%d, %d)\n", x, y);
+            onTap(x, y);
+            return;
+        }
+        // Nothing latched: fall back to polling (catches a finger still down)
         M5.update();
         delay(10);
         M5.update();
