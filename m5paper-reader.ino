@@ -435,46 +435,80 @@ void shutdownWiFi() {
     Serial.println("WiFi: off");
 }
 
-// Download a page JPEG into a newly allocated PSRAM buffer.
-// Caller owns the buffer (must free or store in cache).
-uint8_t* fetchPageRaw(const char* bookId, int page, int* outLen) {
-    if (!ensureWiFi()) return nullptr;
+#define HTTP_MAX_BODY   (2 * 1024 * 1024)   // sanity cap for downloaded images
 
-    String url = serverBase() + "/api/books/" + bookId
-               + "/page/" + String(page) + "?quality=80";
+// Stream sink that appends into a growing PSRAM buffer. Used with
+// HTTPClient::writeToStream(), which handles Content-Length, chunked
+// transfer encoding and read-until-close bodies.
+class PsramSink : public Stream {
+public:
+    uint8_t* buf = nullptr;
+    size_t   len = 0;
+    size_t   cap = 0;
+    bool     failed = false;
+
+    bool reserve(size_t want) {
+        if (want <= cap) return true;
+        if (want > HTTP_MAX_BODY) { failed = true; return false; }
+        size_t nc = cap ? cap : 64 * 1024;
+        while (nc < want) nc *= 2;
+        if (nc > HTTP_MAX_BODY) nc = HTTP_MAX_BODY;
+        uint8_t* nb = (uint8_t*)ps_realloc(buf, nc);
+        if (!nb) { failed = true; return false; }
+        buf = nb;
+        cap = nc;
+        return true;
+    }
+    size_t write(const uint8_t* d, size_t n) override {
+        if (failed || !reserve(len + n)) return 0;
+        memcpy(buf + len, d, n);
+        len += n;
+        return n;
+    }
+    size_t write(uint8_t b) override { return write(&b, 1); }
+    int available() override { return 0; }
+    int read() override { return -1; }
+    int peek() override { return -1; }
+    void flush() override {}
+};
+
+// GET `url` into a newly allocated PSRAM buffer. Returns nullptr on any
+// failure. Caller owns the buffer (must free or store in cache).
+uint8_t* httpGetToPsram(const String& url, uint32_t timeoutMs, int* outLen) {
+    if (!ensureWiFi()) return nullptr;
 
     HTTPClient http;
     http.begin(url);
-    http.setTimeout(15000);
+    http.setTimeout(timeoutMs);
     int code = http.GET();
-
     if (code != 200) {
         http.end();
         return nullptr;
     }
 
-    int size = http.getSize();
-    if (size <= 0) { http.end(); return nullptr; }
+    PsramSink sink;
+    int size = http.getSize();          // -1 if chunked / no Content-Length
+    if (size > 0) sink.reserve(size);
 
-    uint8_t* buf = (uint8_t*)ps_malloc(size);
-    if (!buf) { http.end(); return nullptr; }
-
-    WiFiClient* s = http.getStreamPtr();
-    int got = 0;
-    while (got < size) {
-        int r = s->readBytes(buf + got, size - got);
-        if (r <= 0) break;
-        got += r;
-    }
+    int written = sink.failed ? -1 : http.writeToStream(&sink);
     http.end();
 
-    if (got < size) {
-        free(buf);
+    if (written <= 0 || sink.failed || sink.len == 0
+        || (size > 0 && (int)sink.len != size)) {
+        free(sink.buf);
         return nullptr;
     }
 
-    *outLen = size;
-    return buf;
+    *outLen = sink.len;
+    return sink.buf;
+}
+
+// Download a page JPEG into a newly allocated PSRAM buffer.
+// Caller owns the buffer (must free or store in cache).
+uint8_t* fetchPageRaw(const char* bookId, int page, int* outLen) {
+    String url = serverBase() + "/api/books/" + bookId
+               + "/page/" + String(page) + "?quality=80";
+    return httpGetToPsram(url, 15000, outLen);
 }
 
 void syncProgress(int page) {
@@ -494,34 +528,12 @@ void fetchThumb(int idx) {
     if (thumbs[idx].tried) return;
     thumbs[idx].tried = true;
 
-    if (!ensureWiFi()) return;
-
     String url = serverBase() + "/api/books/" + books[idx].id
                + "/cover?w=80&h=110";
 
-    HTTPClient http;
-    http.begin(url);
-    http.setTimeout(10000);
-    int code = http.GET();
-
-    if (code != 200) { http.end(); return; }
-
-    int size = http.getSize();
-    if (size <= 0) { http.end(); return; }
-
-    uint8_t* buf = (uint8_t*)ps_malloc(size);
-    if (!buf) { http.end(); return; }
-
-    WiFiClient* s = http.getStreamPtr();
-    int got = 0;
-    while (got < size) {
-        int r = s->readBytes(buf + got, size - got);
-        if (r <= 0) break;
-        got += r;
-    }
-    http.end();
-
-    if (got < size) { free(buf); return; }
+    int size = 0;
+    uint8_t* buf = httpGetToPsram(url, 10000, &size);
+    if (!buf) return;
 
     thumbs[idx].data = buf;
     thumbs[idx].dataLen = size;
