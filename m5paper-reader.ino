@@ -576,10 +576,8 @@ void showMessage(const char* line1, const char* line2 = nullptr) {
     M5.Display.display();
 }
 
-#define RETRY_HINT "Retrying in 5s | Tap to retry"
-
 // Error screen: title, the specific reason (word-wrapped), and a footer hint
-void showError(const char* title, const char* detail, const char* footer = RETRY_HINT) {
+void showError(const char* title, const char* detail, const char* footer) {
     M5.Display.setEpdMode(epd_quality);
     M5.Display.fillScreen(TFT_WHITE);
     M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
@@ -607,16 +605,57 @@ void netErrSet(NetErr* e, const char* fmt, ...) {
     va_end(ap);
 }
 
-void showWifiFailed() {
+// ── Error state: retry with backoff, sleep in between, give up eventually ──
+// Delay before each successive retry while the error persists
+const uint32_t RETRY_STEPS_MS[] = { 5000, 15000, 30000, 60000, 120000, 300000 };
+const int      RETRY_STEP_COUNT = sizeof(RETRY_STEPS_MS) / sizeof(RETRY_STEPS_MS[0]);
+int           retryStep    = 0;
+uint32_t      retryDelayMs = 5000;
+unsigned long errorSince   = 0;      // start of the current error streak (0 = none)
+char lastErrTitle[48]   = "";
+char lastErrDetail[128] = "";
+
+// Show an error screen and schedule the next automatic retry
+void enterError(const char* title, const char* detail) {
+    unsigned long now = millis();
+    if (errorSince == 0) errorSince = now ? now : 1;
+    retryDelayMs = RETRY_STEPS_MS[retryStep];
+    if (retryStep < RETRY_STEP_COUNT - 1) retryStep++;
+    strlcpy(lastErrTitle, title, sizeof(lastErrTitle));
+    strlcpy(lastErrDetail, detail ? detail : "", sizeof(lastErrDetail));
+
+    char footer[64];
+    if (retryDelayMs < 60000)
+        snprintf(footer, sizeof(footer), "Retrying in %lus | Tap to retry",
+                 (unsigned long)(retryDelayMs / 1000));
+    else
+        snprintf(footer, sizeof(footer), "Retrying in %lu min | Tap to retry",
+                 (unsigned long)(retryDelayMs / 60000));
+    Serial.printf("Error: %s / %s (retry in %lus)\n", title, lastErrDetail,
+                  (unsigned long)(retryDelayMs / 1000));
+    showError(title, detail, footer);
+
+    state = S_ERROR;
+    errorMillis = now;
+    lastActivity = now;
+}
+
+// Back to normal operation: reset the backoff schedule
+void clearErrorBackoff() {
+    retryStep = 0;
+    errorSince = 0;
+}
+
+void enterWifiError() {
     char why[96];
     snprintf(why, sizeof(why), "Can't connect to WiFi \"%s\"", WIFI_SSID);
-    showError("WiFi Failed", why);
+    enterError("WiFi Failed", why);
 }
 
 // After loadLibrary(): failed (reason in err) or succeeded with no books
-void showLibraryFailed(const NetErr& err) {
-    if (err.msg[0]) showError("Can't load library", err.msg);
-    else            showError("No books found", "Add books to your book server");
+void enterLibraryError(const NetErr& err) {
+    if (err.msg[0]) enterError("Can't load library", err.msg);
+    else            enterError("No books found", "Add books to your book server");
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -1061,7 +1100,12 @@ void enterShutdown() {
     saveBookToNVS(synced);  // includes page number + metadata
 
     drawSleepIcon();
+    powerOffNow();
+}
 
+// Put the display to sleep and cut power. Never returns.
+void powerOffNow() {
+    M5.Display.waitDisplay();
     M5.Display.sleep();
     M5.Display.waitDisplay();
 
@@ -1075,6 +1119,42 @@ void enterShutdown() {
 
     Serial.flush();
     M5.Power.powerOff();
+}
+
+// The error has persisted for SHUTDOWN_MS: leave the reason on the e-ink
+// screen (it stays visible unpowered) and power off.
+void enterErrorShutdown() {
+    Serial.println("Error persisted, powering off to save battery");
+    stopPrefetch();
+    shutdownWiFi();
+    showError("Powered off", lastErrDetail[0] ? lastErrDetail : lastErrTitle,
+              "Turn the device on to retry");
+    powerOffNow();
+}
+
+// Light sleep until the next scheduled retry, or until the user taps/presses.
+void enterErrorSleep() {
+    unsigned long waited = millis() - errorMillis;
+    if (waited >= retryDelayMs) return;
+    uint64_t remainingMs = retryDelayMs - waited;
+    Serial.printf("Error: sleeping %lus until next retry\n", (unsigned long)(remainingMs / 1000));
+
+    stopPrefetch();
+    shutdownWiFi();
+    M5.Display.waitDisplay();   // don't sleep mid e-ink refresh
+    Serial.flush();
+
+    configureGpioWake();
+    esp_sleep_enable_timer_wakeup(remainingMs * 1000ULL);
+    esp_light_sleep_start();
+
+    if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER) return;  // retry is due
+
+    Serial.println("Woke from error sleep (user input)");
+    lastActivity = millis();
+    lastInput = millis();
+    handleWakeInput();          // a tap retries immediately (S_ERROR -> S_BOOT)
+    lastInput = millis();
 }
 
 void enterLightSleep() {
@@ -1245,9 +1325,7 @@ bool openBook(int idx) {
         curBookId[0] = '\0';
         NetErr err;
         netErrSet(&err, "Can't connect to WiFi \"%s\"", WIFI_SSID);
-        showError("No WiFi", err.msg);
-        state = S_ERROR;
-        errorMillis = millis();
+        enterError("No WiFi", err.msg);
         return false;
     }
 
@@ -1255,9 +1333,7 @@ bool openBook(int idx) {
     NetErr err;
     if (!fetchBookMeta(books[idx].id, 30000, &meta, &err)) {
         curBookId[0] = '\0';
-        showError("Failed to open", err.msg);
-        state = S_ERROR;
-        errorMillis = millis();
+        enterError("Failed to open", err.msg);
         return false;
     }
     totalPages = meta.totalPages;
@@ -1570,10 +1646,7 @@ void setup() {
         // Cached JPEG missing — fall back to WiFi-based restore
         showMessage("Waking up...");
         if (!connectWiFi()) {
-            showWifiFailed();
-            state = S_ERROR;
-            errorMillis = millis();
-            lastActivity = millis();
+            enterWifiError();
             return;
         }
 
@@ -1601,9 +1674,7 @@ void setup() {
                 state = S_LIBRARY;
                 drawLibrary();
             } else {
-                showLibraryFailed(err);
-                state = S_ERROR;
-                errorMillis = millis();
+                enterLibraryError(err);
             }
         }
 
@@ -1615,18 +1686,14 @@ void setup() {
     // Normal boot flow
     showMessage("Connecting to WiFi...", WIFI_SSID);
     if (!connectWiFi()) {
-        showWifiFailed();
-        state = S_ERROR;
-        errorMillis = millis();
+        enterWifiError();
         return;
     }
 
     showMessage("Loading library...");
     NetErr err;
     if (!loadLibrary(&err) || bookCount == 0) {
-        showLibraryFailed(err);
-        state = S_ERROR;
-        errorMillis = millis();
+        enterLibraryError(err);
         return;
     }
 
@@ -1638,30 +1705,41 @@ void setup() {
 void loop() {
     M5.update();
 
+    // One retry attempt; on failure enterError() schedules the next one
     if (state == S_BOOT) {
+        drawStatusBadge("Retrying...");
         NetErr err;
         if (!connectWiFi()) {
-            netErrSet(&err, "Can't connect to WiFi \"%s\"", WIFI_SSID);
+            enterWifiError();
         } else if (loadLibrary(&err) && bookCount > 0) {
+            clearErrorBackoff();
             state = S_LIBRARY;
+            lastActivity = millis();
             drawLibrary();
-            return;
-        } else if (!err.msg[0]) {
-            netErrSet(&err, "Server returned no books");
+        } else {
+            enterLibraryError(err);
         }
-        showError("Retrying...", err.msg, nullptr);
-        delay(3000);
         return;
     }
 
-    // Auto-retry after 5s in error state
-    if (state == S_ERROR && millis() - errorMillis > 5000) {
-        state = S_BOOT;
-        lastActivity = millis();
+    if (state == S_ERROR) {
+        // Still failing after SHUTDOWN_MS: power off instead of draining the battery
+        if (millis() - errorSince > SHUTDOWN_MS) enterErrorShutdown();
+        // Time for the next scheduled retry
+        if (millis() - errorMillis >= retryDelayMs) {
+            state = S_BOOT;
+            return;
+        }
     }
 
     handleTouch();
     handleButtons();
+
+    // Waiting for a retry: sleep until it's due (or the user taps)
+    if (state == S_ERROR && millis() - lastInput > 2000) {
+        enterErrorSleep();
+        return;
+    }
 
     // Apply the prefetch worker's drift check (after offline restore)
     applyDriftResult();
