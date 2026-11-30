@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Optional
 
 import config
+from fsutil import write_atomic
 
 log = logging.getLogger(__name__)
 
@@ -127,7 +128,8 @@ class JellyfinClient:
         resp.raise_for_status()
 
         local_path.parent.mkdir(parents=True, exist_ok=True)
-        local_path.write_bytes(resp.content)
+        # Atomic: a partial file would be taken as the cached book forever
+        write_atomic(local_path, resp.content)
         log.info(f"Downloaded {len(resp.content)} bytes")
         return local_path
 
@@ -138,13 +140,6 @@ class JellyfinClient:
         resp = await self._client.get("/Users")
         resp.raise_for_status()
         return resp.json()
-
-    async def get_first_user_id(self) -> Optional[str]:
-        """Get the first (or only) user's ID as a convenience."""
-        users = await self.get_users()
-        if users:
-            return users[0]["Id"]
-        return None
 
     async def get_jellyfin_progress(self, user_id: str, item_id: str) -> Optional[dict]:
         """

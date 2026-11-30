@@ -10,16 +10,14 @@ import io
 import json
 import logging
 import pickle
-import re
 import struct
-import textwrap
 import zlib
 from pathlib import Path
 from typing import Optional
 
 import ebooklib
 from ebooklib import epub
-from bs4 import BeautifulSoup, NavigableString, Tag
+from bs4 import BeautifulSoup, Tag
 from PIL import Image, ImageDraw, ImageFont
 
 try:
@@ -30,6 +28,7 @@ except ImportError:
     HAS_PYMUPDF = False
 
 import config
+from fsutil import write_atomic
 
 log = logging.getLogger(__name__)
 
@@ -200,6 +199,8 @@ class PageLayout:
         self.font = _load_font(self.font_size)
         self.font_bold = _load_font(self.font_size + 4, "bold")
         self.font_heading = _load_font(self.font_size + 8, "bold")
+        self.font_footer = _load_font(max(16, self.font_size - 6))      # text pages
+        self.font_page_num = _load_font(max(14, self.font_size - 8))    # image pages
 
     def _wrap_text(self, text: str, font: ImageFont.FreeTypeFont) -> list[str]:
         """Word-wrap text to fit within text_width using actual font metrics."""
@@ -382,7 +383,7 @@ class BookRenderer:
 
         # Page number footer
         footer = f"— {page_num + 1} / {total_pages} —"
-        small_font = _load_font(max(16, config.FONT_SIZE - 6))
+        small_font = self.layout.font_footer
         bbox = small_font.getbbox(footer)
         fw = bbox[2] - bbox[0]
         draw.text(
@@ -434,7 +435,7 @@ class BookRenderer:
 
         # Subtle page number overlay (bottom-right, semi-transparent)
         draw = ImageDraw.Draw(canvas)
-        small_font = _load_font(max(14, config.FONT_SIZE - 8))
+        small_font = self.layout.font_page_num
         footer = f"{page_num + 1}/{total_pages}"
         bbox = small_font.getbbox(footer)
         fw = bbox[2] - bbox[0]
@@ -551,10 +552,8 @@ class BookRenderer:
 
     def _save_pages(self, cache_key: str, pages: list) -> None:
         path = self._pages_path(cache_key)
-        tmp = path.with_suffix(".tmp")
         try:
-            tmp.write_bytes(pickle.dumps(pages, protocol=pickle.HIGHEST_PROTOCOL))
-            tmp.replace(path)
+            write_atomic(path, pickle.dumps(pages, protocol=pickle.HIGHEST_PROTOCOL))
         except Exception:
             log.exception(f"Could not save page layout {path}")
 
@@ -620,7 +619,7 @@ class BookRenderer:
                 "pages": pages,
             }
 
-        meta_path.write_text(json.dumps(meta))
+        write_atomic(meta_path, json.dumps(meta))
         return meta
 
     def get_page_image(
@@ -655,11 +654,9 @@ class BookRenderer:
         if img.mode == "L":
             img = img.convert("RGB")
         buf = io.BytesIO()
-        if img.mode == "L":
-            img = img.convert("RGB")
         img.save(buf, format="JPEG", quality=quality)
         jpeg_bytes = buf.getvalue()
-        cache_path.write_bytes(jpeg_bytes)
+        write_atomic(cache_path, jpeg_bytes)
 
         return jpeg_bytes
 
@@ -693,7 +690,7 @@ class BookRenderer:
         pages = self._epub_pages(info)
         instr = pages[page_num]
         if len(instr) == 1 and instr[0].get("type") == "image":
-            cache_path.write_bytes(b"")
+            write_atomic(cache_path, b"")
             return None
 
         img = self._render_page_image(instr, page_num, info["total_pages"])
@@ -707,7 +704,7 @@ class BookRenderer:
         packed = ((int.from_bytes(px[0::2], "big") << 4)
                   | int.from_bytes(px[1::2], "big")).to_bytes(n, "big")
         data = b"G4" + bytes([1, 0]) + struct.pack("<HH", w, h) + zlib.compress(packed, 9)
-        cache_path.write_bytes(data)
+        write_atomic(cache_path, data)
         return data
 
     def get_page_count(self, book_id: str) -> int:
@@ -728,6 +725,6 @@ class BookRenderer:
             del self._book_cache[book_id]
         elif not book_id:
             if self.cache_dir.exists():
-                shutil.rmtree(self.cache_dir); self.cache_dir.mkdir(parents=True, exist_ok=True)
+                shutil.rmtree(self.cache_dir)
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             self._book_cache.clear()
