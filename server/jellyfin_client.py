@@ -3,6 +3,7 @@ Jellyfin API client for book library access.
 """
 
 import httpx
+from datetime import datetime, timezone
 import logging
 from pathlib import Path
 from typing import Optional
@@ -23,7 +24,7 @@ class JellyfinClient:
         self.user_id: Optional[str] = None
         self._client = httpx.AsyncClient(
             base_url=self.base,
-            headers={"X-Emby-Token": self.api_key},
+            headers={"Authorization": f'MediaBrowser Token="{self.api_key}"'},
             timeout=30.0,
         )
 
@@ -55,7 +56,7 @@ class JellyfinClient:
         params = {
             "IncludeItemTypes": "Book",
             "Recursive": "true",
-            "Fields": "Path,MediaSources,Overview,DateCreated,UserData",
+            "Fields": "Path,MediaSources,Overview,DateCreated,UserData,People,ProductionYear",
             "SortBy": "SortName",
             "SortOrder": "Ascending",
         }
@@ -195,6 +196,7 @@ class JellyfinClient:
             "ItemId": item_id,
             "PlaybackPositionTicks": ticks,
             "Played": is_finished,
+            "LastPlayedDate": datetime.now(timezone.utc).isoformat(),
         }
 
         resp = await self._client.post(
