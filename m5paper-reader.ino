@@ -2,7 +2,7 @@
  * M5Paper E-Reader v2
  *
  * Features:
- *   - PSRAM page cache with background prefetch (±3 pages)
+ *   - PSRAM page cache with background prefetch (3 pages ahead, 2 behind)
  *   - Fast page turns (epd_text) with periodic full refresh
  *   - Two-tier sleep: light sleep at 10s, true shutdown at 10min
  *   - Instant offline restore via LittleFS page cache + NVS metadata
@@ -138,9 +138,10 @@ bool trustServerPage = false;          // drift check may move us to the server'
 SemaphoreHandle_t netMutex;
 
 // ═══════════════════════════════════════════════════════════
-//  THUMBNAIL CACHE (in PSRAM)
+//  SHARED TYPES
 // ═══════════════════════════════════════════════════════════
 
+// Reading position saved in NVS at shutdown (see getRestoreData)
 struct RestoreData {
     char bookId[40];
     char bookTitle[128];
@@ -439,6 +440,8 @@ void clearNVSBook() {
 
 // The flash copy of the current page is tagged (in NVS) with the book id
 // and page it shows, so a restore can never show a page from elsewhere.
+// It holds the page as downloaded (g4 or JPEG); the ".jpg" name and the
+// "jpg*" NVS keys predate g4 and are kept so saved pages survive updates.
 #define PAGE_FILE     "/page.jpg"
 #define PAGE_TMP_FILE "/page.tmp"
 
@@ -502,15 +505,15 @@ void savePageToFS() {
 // there is none, or it's tagged as a different book/page.
 // Caller must free the returned pointer.
 uint8_t* loadPageFromFS(const char* bookId, int page, int* outLen) {
-    char jpgBook[40] = {};
+    char savedBook[40] = {};
     Preferences prefs;
     prefs.begin("reader", true);
-    prefs.getString("jpgBook", jpgBook, sizeof(jpgBook));
-    int jpgPage = prefs.getInt("jpgPage", -1);
+    prefs.getString("jpgBook", savedBook, sizeof(savedBook));
+    int savedPage = prefs.getInt("jpgPage", -1);
     prefs.end();
-    if (strcmp(jpgBook, bookId) != 0 || jpgPage != page) {
+    if (strcmp(savedBook, bookId) != 0 || savedPage != page) {
         Serial.printf("FS: cached page is for %s/%d, want %s/%d, ignoring\n",
-                      jpgBook[0] ? jpgBook : "(none)", jpgPage, bookId, page);
+                      savedBook[0] ? savedBook : "(none)", savedPage, bookId, page);
         return nullptr;
     }
 
@@ -617,7 +620,7 @@ int wordWrap(const char* text, int maxW, int maxLines, char out[][48]) {
                 // Break at last space if possible
                 if (lastSpace > 0) {
                     line[lastSpace] = '\0';
-                    p = text + (p - text) - (lineLen - lastSpace) + 1;
+                    p -= lineLen - lastSpace - 1;   // resume after the space
                 }
                 break;
             }
@@ -680,6 +683,12 @@ void netErrSet(NetErr* e, const char* fmt, ...) {
     va_end(ap);
 }
 
+// WiFi didn't connect
+void netErrWifi(NetErr* e) {
+    netErrSet(e, "Can't connect to WiFi \"%s\"", WIFI_SSID);
+    if (e) e->code = -1;
+}
+
 // ── Error state: retry with backoff, sleep in between, give up eventually ──
 // Delay before each successive retry while the error persists
 const uint32_t RETRY_STEPS_MS[] = { 5000, 15000, 30000, 60000, 120000, 300000 };
@@ -722,9 +731,9 @@ void clearErrorBackoff() {
 }
 
 void enterWifiError() {
-    char why[96];
-    snprintf(why, sizeof(why), "Can't connect to WiFi \"%s\"", WIFI_SSID);
-    enterError("WiFi Failed", why);
+    NetErr err;
+    netErrWifi(&err);
+    enterError("WiFi Failed", err.msg);
 }
 
 // After loadLibrary(): failed (reason in err) or succeeded with no books
@@ -737,7 +746,7 @@ void enterLibraryError(const NetErr& err) {
 //  NETWORK
 // ═══════════════════════════════════════════════════════════
 
-WiFiClient netClient;   // kept open between requests (see httpGetToPsramLocked)
+WiFiClient netClient;   // kept open between requests (see httpSendLocked)
 
 // Every request is bounded (WiFi connect 20 s, HTTP connect/header/body
 // timeouts), so the lock is never legitimately held this long. If it is,
@@ -914,29 +923,39 @@ uint8_t* httpGetToPsram(const String& url, uint32_t timeoutMs, int* outLen,
     return buf;
 }
 
+// One keep-alive connection to the book server, reused across requests
+// (all HTTP goes through netLock, so there's only ever one user)
+HTTPClient httpConn;
+
+// Send a request on the shared connection. Returns the HTTP status, or a
+// negative HTTPClient error. The response is then read from httpConn; the
+// caller ends it (and drops netClient if the body wasn't fully read).
+// Caller holds the net lock.
+int httpSendLocked(const char* method, const String& url, uint32_t timeoutMs) {
+    httpConn.setReuse(true);
+    bool reused = netClient.connected();
+    httpConn.begin(netClient, url);
+    httpConn.setTimeout(timeoutMs);
+    int code = httpConn.sendRequest(method);
+    if (code < 0 && reused) {   // server closed the idle connection: retry once
+        httpConn.end();
+        netClient.stop();
+        httpConn.begin(netClient, url);
+        httpConn.setTimeout(timeoutMs);
+        code = httpConn.sendRequest(method);
+    }
+    return code;
+}
+
 uint8_t* httpGetToPsramLocked(const String& url, uint32_t timeoutMs, int* outLen,
                               NetErr* err) {
     if (!ensureWiFi()) {
-        netErrSet(err, "Can't connect to WiFi \"%s\"", WIFI_SSID);
-        if (err) err->code = -1;
+        netErrWifi(err);
         return nullptr;
     }
 
-    // One keep-alive connection to the book server, reused across requests
-    // (all HTTP goes through netLock, so there's only ever one user)
-    static HTTPClient http;
-    http.setReuse(true);
-    bool reused = netClient.connected();
-    http.begin(netClient, url);
-    http.setTimeout(timeoutMs);
-    int code = http.GET();
-    if (code < 0 && reused) {   // server closed the idle connection: retry once
-        http.end();
-        netClient.stop();
-        http.begin(netClient, url);
-        http.setTimeout(timeoutMs);
-        code = http.GET();
-    }
+    HTTPClient& http = httpConn;
+    int code = httpSendLocked("GET", url, timeoutMs);
     if (code < 0) {
         String why = HTTPClient::errorToString(code);
         Serial.printf("HTTP: %s for %s\n", why.c_str(), url.c_str());
@@ -1032,13 +1051,17 @@ bool syncProgress(int page) {
     bool ok = false;
     netLock();
     if (ensureWiFi()) {
-        HTTPClient http;
-        http.begin(bookUrl(curBookId) + "/progress?page=" + String(page));
-        http.setTimeout(5000);
-        int code = http.POST("");
-        http.end();
+        // On the page-download connection: no new TCP handshake per sync
+        String url = bookUrl(curBookId) + "/progress?page=" + String(page);
+        int code = httpSendLocked("POST", url, 5000);
         ok = code >= 200 && code < 300;
         if (!ok) Serial.printf("Sync: page %d failed (HTTP %d)\n", page, code);
+        // Read the (small) reply so the connection can be reused
+        PsramSink sink;
+        bool drained = code > 0 && httpConn.getSize() >= 0 && sink.readBody(httpConn, 5000);
+        free(sink.buf);
+        httpConn.end();
+        if (!drained) netClient.stop();
     }
     netUnlock();
     if (ok) lastSyncedPage = page;
@@ -1065,6 +1088,15 @@ void serverDriftCheck(uint32_t gen) {
     }
 }
 
+// Push the progress sync the main loop asked for, if any
+void runPendingSync() {
+    if (!syncNeeded || !prefetchRunning) return;
+    int pg = syncPage;
+    syncNeeded = false;
+    Serial.printf("[prefetch] syncing progress to page %d\n", pg);
+    syncProgress(pg);
+}
+
 // One unit of prefetch work: progress sync, then fetch the pages around the
 // current center, with any drift check right after the two neighbours.
 // Runs with prefetchPassMutex held.
@@ -1074,12 +1106,7 @@ void prefetchPass() {
     uint32_t gen = cacheGeneration();
 
     // Handle progress sync request (non-blocking for main loop)
-    if (syncNeeded && prefetchRunning) {
-        int pg = syncPage;
-        syncNeeded = false;
-        Serial.printf("[prefetch] syncing progress to page %d\n", pg);
-        syncProgress(pg);
-    }
+    runPendingSync();
 
     if (!prefetchRunning || curBookId[0] == '\0' || prefetchCenter < 0) return;
 
@@ -1141,12 +1168,7 @@ void prefetchPass() {
     }
 
     // Check for sync requests that arrived during prefetch
-    if (syncNeeded && prefetchRunning) {
-        int pg = syncPage;
-        syncNeeded = false;
-        Serial.printf("[prefetch] syncing progress to page %d\n", pg);
-        syncProgress(pg);
-    }
+    runPendingSync();
 
     // WiFi stays on while reading — shut down happens at sleep time
 }
@@ -1525,6 +1547,11 @@ void rebuildView() {
     free(view);
     view = (int*)ps_malloc(sizeof(int) * max(bookCount, 1));
     viewCount = 0;
+    if (!view) {   // out of memory: show an empty grid rather than crash
+        Serial.println("Library: out of memory for the view");
+        libPage = 0;
+        return;
+    }
     for (int i = 0; i < bookCount; i++) {
         if (passesFilter(books[i])) view[viewCount++] = i;
     }
@@ -2248,8 +2275,8 @@ void initLibrary() {
 // Open a book whose current page is saved on flash, without the network
 bool openBookOffline(int idx) {
     int len = 0;
-    uint8_t* jpg = loadPageFromFS(books[idx].id, fsPage, &len);
-    if (!jpg) {
+    uint8_t* data = loadPageFromFS(books[idx].id, fsPage, &len);
+    if (!data) {
         libToast("Needs WiFi");
         return false;
     }
@@ -2264,8 +2291,8 @@ bool openBookOffline(int idx) {
     cacheClear();
     beginReading(false);
     requestFullRefresh();
-    drawPageImage(jpg, len);
-    cacheStore(curPage, jpg, len, curPage);
+    drawPageImage(data, len);
+    cacheStore(curPage, data, len, curPage);
     displayedPage = curPage;
     trustServerPage = false;      // our saved page wins; pushed when back online
     serverCheckNeeded = true;
@@ -2283,7 +2310,7 @@ bool openBook(int idx) {
     if (!ensureWiFi()) {
         curBookId[0] = '\0';
         NetErr err;
-        netErrSet(&err, "Can't connect to WiFi \"%s\"", WIFI_SSID);
+        netErrWifi(&err);
         enterError("No WiFi", err.msg);
         return false;
     }
@@ -2749,7 +2776,7 @@ void setup() {
     Serial.begin(115200);
     Serial.println("\n=== M5Paper E-Reader v2 ===");
     mainTask = xTaskGetCurrentTaskHandle();
-    Serial.printf("Heap: %d  PSRAM: %d\n", ESP.getFreeHeap(), ESP.getFreePsram());
+    Serial.printf("Heap: %u  PSRAM: %u\n", (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
 
     initCache();
 
@@ -2764,10 +2791,10 @@ void setup() {
         clearNVSBook();
 
         // Try instant offline restore from the page image saved on flash
-        int jpegLen = 0;
-        uint8_t* jpegData = loadPageFromFS(rd.bookId, rd.curPage, &jpegLen);
+        int pageLen = 0;
+        uint8_t* pageData = loadPageFromFS(rd.bookId, rd.curPage, &pageLen);
 
-        if (jpegData) {
+        if (pageData) {
             // Populate state from NVS — no WiFi or server needed
             strlcpy(curBookId, rd.bookId, sizeof(curBookId));
             strlcpy(curBookTitle, rd.bookTitle, sizeof(curBookTitle));
@@ -2776,10 +2803,10 @@ void setup() {
 
             // Display cached page immediately
             requestFullRefresh();
-            drawPageImage(jpegData, jpegLen);
+            drawPageImage(pageData, pageLen);
 
             // Store in PSRAM cache for navigation (cacheStore takes ownership)
-            cacheStore(curPage, jpegData, jpegLen, curPage);
+            cacheStore(curPage, pageData, pageLen, curPage);
 
             beginReading(rd.synced);    // re-sync if the server never got this page
             displayedPage = curPage;
