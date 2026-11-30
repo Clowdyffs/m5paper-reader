@@ -67,6 +67,8 @@ struct CachedPage {
     int      pageNum;    // -1 = empty
     uint8_t* data;       // PSRAM buffer
     int      dataLen;
+    int      pins;       // >0 = in use by a reader, must not be freed
+    bool     doomed;     // cleared while pinned; freed on last release
 };
 
 CachedPage pageCache[CACHE_SLOTS];
@@ -141,40 +143,52 @@ void initCache() {
         pageCache[i].pageNum = -1;
         pageCache[i].data = nullptr;
         pageCache[i].dataLen = 0;
+        pageCache[i].pins = 0;
+        pageCache[i].doomed = false;
     }
 }
 
-// Find a cached page, returns slot index or -1
+// Free a slot's buffer and mark it empty. Caller holds cacheMutex.
+static void cacheSlotFree(int i) {
+    free(pageCache[i].data);
+    pageCache[i].data = nullptr;
+    pageCache[i].dataLen = 0;
+    pageCache[i].pageNum = -1;
+    pageCache[i].pins = 0;
+    pageCache[i].doomed = false;
+}
+
+// Find a cached page, returns slot index or -1. Caller holds cacheMutex.
 int cacheFind(int pageNum) {
     for (int i = 0; i < CACHE_SLOTS; i++) {
-        if (pageCache[i].pageNum == pageNum && pageCache[i].data != nullptr)
+        if (pageCache[i].data != nullptr && !pageCache[i].doomed
+            && pageCache[i].pageNum == pageNum)
             return i;
     }
     return -1;
 }
 
-// Evict the page furthest from `center`
+// Free a slot for a new page: an empty one, else the unpinned page
+// furthest from `center`. Returns -1 if every slot is pinned.
+// Caller holds cacheMutex.
 int cacheEvictFurthest(int center) {
+    for (int i = 0; i < CACHE_SLOTS; i++) {
+        if (pageCache[i].data == nullptr) return i;  // empty slot
+    }
     int worst = -1, worstDist = -1;
     for (int i = 0; i < CACHE_SLOTS; i++) {
-        if (pageCache[i].pageNum == -1) return i;  // empty slot
+        if (pageCache[i].pins > 0) continue;          // in use, can't free
         int dist = abs(pageCache[i].pageNum - center);
         if (dist > worstDist) {
             worstDist = dist;
             worst = i;
         }
     }
-    // Free the evicted slot
-    if (worst >= 0 && pageCache[worst].data) {
-        free(pageCache[worst].data);
-        pageCache[worst].data = nullptr;
-        pageCache[worst].dataLen = 0;
-        pageCache[worst].pageNum = -1;
-    }
+    if (worst >= 0) cacheSlotFree(worst);
     return worst;
 }
 
-// Store page data in cache
+// Store page data in cache (cache takes ownership of `data`)
 void cacheStore(int pageNum, uint8_t* data, int len, int center) {
     xSemaphoreTake(cacheMutex, portMAX_DELAY);
     int slot = cacheFind(pageNum);
@@ -189,17 +203,29 @@ void cacheStore(int pageNum, uint8_t* data, int len, int center) {
         pageCache[slot].pageNum = pageNum;
         pageCache[slot].data = data;
         pageCache[slot].dataLen = len;
+        pageCache[slot].pins = 0;
+        pageCache[slot].doomed = false;
     } else {
         free(data);
     }
     xSemaphoreGive(cacheMutex);
 }
 
-// Retrieve page from cache (caller must NOT free the pointer)
-bool cacheGet(int pageNum, uint8_t** outData, int* outLen) {
+// True if the page is cached (no pointer handed out)
+bool cacheHas(int pageNum) {
+    xSemaphoreTake(cacheMutex, portMAX_DELAY);
+    bool found = cacheFind(pageNum) >= 0;
+    xSemaphoreGive(cacheMutex);
+    return found;
+}
+
+// Borrow a cached page. The buffer stays valid (won't be evicted or
+// freed) until cacheRelease(data). Caller must NOT free the pointer.
+bool cacheAcquire(int pageNum, uint8_t** outData, int* outLen) {
     xSemaphoreTake(cacheMutex, portMAX_DELAY);
     int slot = cacheFind(pageNum);
     if (slot >= 0) {
+        pageCache[slot].pins++;
         *outData = pageCache[slot].data;
         *outLen  = pageCache[slot].dataLen;
         xSemaphoreGive(cacheMutex);
@@ -209,13 +235,26 @@ bool cacheGet(int pageNum, uint8_t** outData, int* outLen) {
     return false;
 }
 
+// Return a buffer borrowed with cacheAcquire()
+void cacheRelease(const uint8_t* data) {
+    xSemaphoreTake(cacheMutex, portMAX_DELAY);
+    for (int i = 0; i < CACHE_SLOTS; i++) {
+        if (pageCache[i].data == data && pageCache[i].pins > 0) {
+            pageCache[i].pins--;
+            if (pageCache[i].pins == 0 && pageCache[i].doomed) cacheSlotFree(i);
+            break;
+        }
+    }
+    xSemaphoreGive(cacheMutex);
+}
+
+// Drop every page. Pages currently borrowed are freed on release.
 void cacheClear() {
     xSemaphoreTake(cacheMutex, portMAX_DELAY);
     for (int i = 0; i < CACHE_SLOTS; i++) {
-        if (pageCache[i].data) free(pageCache[i].data);
-        pageCache[i].data = nullptr;
-        pageCache[i].dataLen = 0;
-        pageCache[i].pageNum = -1;
+        if (pageCache[i].data == nullptr) continue;
+        if (pageCache[i].pins > 0) pageCache[i].doomed = true;
+        else                       cacheSlotFree(i);
     }
     xSemaphoreGive(cacheMutex);
 }
@@ -287,17 +326,19 @@ void clearNVSBook() {
 void savePageToFS() {
     uint8_t* data = nullptr;
     int len = 0;
-    if (!cacheGet(curPage, &data, &len)) {
+    if (!cacheAcquire(curPage, &data, &len)) {
         Serial.println("FS: no cached page to save");
         return;
     }
     File f = LittleFS.open("/page.jpg", "w");
     if (!f) {
+        cacheRelease(data);
         Serial.println("FS: failed to open /page.jpg for writing");
         return;
     }
     size_t written = f.write(data, len);
     f.close();
+    cacheRelease(data);
     Serial.printf("FS: saved page JPEG (%d bytes)\n", written);
 }
 
@@ -761,8 +802,7 @@ void prefetchWorker(void* param) {
             if (!prefetchRunning) break;
 
             int pg = order[i];
-            uint8_t* dummy; int dummyLen;
-            if (cacheGet(pg, &dummy, &dummyLen)) continue;  // already cached
+            if (cacheHas(pg)) continue;  // already cached
 
             allCached = false;
 
@@ -1140,8 +1180,9 @@ bool showPage(int page) {
     int len = 0;
     bool fromCache = false;
 
-    // Try cache first
-    if (cacheGet(page, &data, &len)) {
+    // Try cache first (pinned until released below, so the prefetch
+    // task can't evict or free it mid-draw)
+    if (cacheAcquire(page, &data, &len)) {
         Serial.printf("Page %d/%d [CACHE HIT] %dKB\n", page + 1, totalPages, len / 1024);
         fromCache = true;
     } else {
@@ -1163,9 +1204,10 @@ bool showPage(int page) {
 
     curPage = page;
 
-    // Store in cache after display (if it was a miss)
-    if (!fromCache) {
-        // Cache takes ownership of data pointer
+    if (fromCache) {
+        cacheRelease(data);
+    } else {
+        // Store in cache after display. Cache takes ownership of data pointer
         cacheStore(page, data, len, page);
     }
 
