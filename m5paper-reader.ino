@@ -88,6 +88,8 @@ volatile bool wifiNeeded = false;
 
 // Server sync after offline restore
 volatile bool serverCheckNeeded = false;
+volatile int  lastSyncedPage = -1;     // last page the server confirmed for the open book
+bool trustServerPage = false;          // drift check may move us to the server's page
 
 // Serializes all WiFi + HTTP use between the main loop and the prefetch
 // worker (recursive: httpGetToPsram -> ensureWiFi -> connectWiFi nest).
@@ -108,6 +110,7 @@ struct RestoreData {
     char bookTitle[128];
     int  curPage;
     int  totalPages;
+    bool synced;     // server confirmed curPage before shutdown
     bool valid;
 };
 
@@ -323,12 +326,15 @@ unsigned long lastActivity = 0;
 unsigned long errorMillis  = 0;
 
 // NVS helpers for shutdown/restore
-void saveBookToNVS() {
+// `synced` = the server has confirmed curPage (so it's safe to trust the
+// server's page on next boot)
+void saveBookToNVS(bool synced) {
     Preferences prefs;
     prefs.begin("reader", false);
     prefs.putString("bookId", curBookId);
     prefs.putBool("wasReading", state == S_READING);
     prefs.putInt("curPage", curPage);
+    prefs.putBool("synced", synced);
     prefs.putInt("totalPages", totalPages);
     prefs.putString("bookTitle", curBookTitle);
     prefs.end();
@@ -345,6 +351,7 @@ RestoreData getRestoreData() {
         prefs.getString("bookTitle", rd.bookTitle, sizeof(rd.bookTitle));
         rd.curPage = prefs.getInt("curPage", 0);
         rd.totalPages = prefs.getInt("totalPages", 1);
+        rd.synced = prefs.getBool("synced", true);   // pre-flag firmware: old behavior
         rd.valid = (rd.bookId[0] != '\0');
     }
     prefs.end();
@@ -771,18 +778,24 @@ bool fetchBookMeta(const char* bookId, uint32_t timeoutMs, BookMeta* m,
     return true;
 }
 
-void syncProgress(int page) {
-    if (curBookId[0] == '\0') return;
-    if (state == S_ERROR || state == S_BOOT) return;
+// Push reading progress to the server. Returns true if the server accepted it.
+bool syncProgress(int page) {
+    if (curBookId[0] == '\0') return false;
+    if (state == S_ERROR || state == S_BOOT) return false;
+    bool ok = false;
     netLock();
     if (ensureWiFi()) {
         HTTPClient http;
         http.begin(bookUrl(curBookId) + "/progress?page=" + String(page));
         http.setTimeout(5000);
-        http.POST("");
+        int code = http.POST("");
         http.end();
+        ok = code >= 200 && code < 300;
+        if (!ok) Serial.printf("Sync: page %d failed (HTTP %d)\n", page, code);
     }
     netUnlock();
+    if (ok) lastSyncedPage = page;
+    return ok;
 }
 
 void fetchThumb(int idx) {
@@ -988,9 +1001,10 @@ void enterShutdown() {
 
     stopPrefetch();
     savePageToFS();         // save page JPEG to flash while cache is valid
-    syncProgress(curPage);  // best-effort server sync
+    // Best-effort server sync; remember whether the server has our page
+    bool synced = syncProgress(curPage) || lastSyncedPage == curPage;
     shutdownWiFi();
-    saveBookToNVS();        // includes page number + metadata
+    saveBookToNVS(synced);  // includes page number + metadata
 
     drawSleepIcon();
 
@@ -1214,6 +1228,8 @@ bool openBook(int idx) {
 
 // Enter reading state for curBookId/curPage. `synced` = server already has curPage.
 void beginReading(bool synced) {
+    lastSyncedPage = synced ? curPage : -1;
+    trustServerPage = false;
     state = S_READING;
     prefetchDone = false;
     progressSynced = synced;
@@ -1304,6 +1320,16 @@ void applyDriftResult() {
     int serverPage = r.meta.currentPage >= 0 ? r.meta.currentPage : curPage;
     if (serverPage == curPage) return;
 
+    // Only follow the server if it had our position before shutdown (so a
+    // difference means reading elsewhere) and the user hasn't turned a page
+    // since restore. Otherwise our position wins: push it to the server.
+    if (!trustServerPage) {
+        Serial.printf("Page drift ignored: local=%d server=%d, pushing local\n",
+                      curPage, serverPage);
+        progressSynced = false;
+        return;
+    }
+
     Serial.printf("Page drift: local=%d server=%d\n", curPage, serverPage);
     curPage = serverPage;
     cacheClear();
@@ -1317,6 +1343,7 @@ void turnPage(int delta) {
 
     prefetchDone = false;
     progressSynced = false;
+    trustServerPage = false;   // the user's own position now wins over the server's
     showPage(target);
     kickPrefetch();
 }
@@ -1435,8 +1462,9 @@ void setup() {
             // Store in PSRAM cache for navigation (cacheStore takes ownership)
             cacheStore(curPage, jpegData, jpegLen, curPage);
 
-            beginReading(true);        // no need to sync what we just restored
-            serverCheckNeeded = true;  // check server for page drift
+            beginReading(rd.synced);    // re-sync if the server never got this page
+            trustServerPage = rd.synced;
+            serverCheckNeeded = true;   // check server for page drift
             startPrefetch();
 
             lastActivity = millis();
@@ -1461,7 +1489,9 @@ void setup() {
         NetErr err;
         if (fetchBookMeta(curBookId, 30000, &meta, &err)) {
             totalPages = meta.totalPages;
-            curPage    = max(0, meta.currentPage);
+            // Server's page only if it had ours before shutdown; else ours wins
+            curPage    = rd.synced ? max(0, meta.currentPage)
+                                   : constrain(rd.curPage, 0, totalPages - 1);
             strlcpy(curBookTitle, meta.title[0] ? meta.title : "Unknown", sizeof(curBookTitle));
 
             Serial.printf("Restoring: %s page %d/%d\n", curBookTitle, curPage + 1, totalPages);
