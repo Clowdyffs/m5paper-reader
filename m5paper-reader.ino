@@ -27,6 +27,7 @@
 #include <Preferences.h>
 #include <LittleFS.h>
 #include <algorithm>
+#include <miniz.h>          // ESP32 ROM inflate (tinfl)
 
 // ═══════════════════════════════════════════════════════════
 //  CONFIG
@@ -365,7 +366,7 @@ unsigned long libRefreshedAt = 0;
 uint32_t   libHash = 0;             // hash of the last applied /api/books body
 uint32_t   libDrawnSig = 0;         // visibleSignature() at the last full draw
 uint32_t   coverTick = 0;
-char       fsPageBook[40] = "";     // book/page of the JPEG saved on flash
+char       fsPageBook[40] = "";     // book/page of the image saved on flash
 int        fsPage = -1;
 
 // Library work for the background worker
@@ -453,7 +454,7 @@ void clearPageFS() {
     fsPage = -1;
 }
 
-// Persist current page JPEG to flash for instant restore. On any failure
+// Persist current page image to flash for instant restore. On any failure
 // the old file is removed rather than left behind.
 void savePageToFS() {
     uint8_t* data = nullptr;
@@ -494,7 +495,7 @@ void savePageToFS() {
     prefs.end();
     strlcpy(fsPageBook, curBookId, sizeof(fsPageBook));
     fsPage = curPage;
-    Serial.printf("FS: saved page %d JPEG (%d bytes)\n", curPage, len);
+    Serial.printf("FS: saved page %d (%d bytes)\n", curPage, len);
 }
 
 // Load the flash copy of `page` of `bookId` into PSRAM. Returns nullptr if
@@ -526,7 +527,7 @@ uint8_t* loadPageFromFS(const char* bookId, int page, int* outLen) {
     f.close();
     if (got != size) { free(buf); return nullptr; }
     *outLen = size;
-    Serial.printf("FS: loaded page %d JPEG (%d bytes)\n", page, size);
+    Serial.printf("FS: loaded page %d (%d bytes)\n", page, size);
     return buf;
 }
 
@@ -972,10 +973,10 @@ uint8_t* httpGetToPsramLocked(const String& url, uint32_t timeoutMs, int* outLen
     return sink.buf;
 }
 
-// Download a page JPEG into a newly allocated PSRAM buffer.
+// Download a page image (g4 or JPEG) into a newly allocated PSRAM buffer.
 // Caller owns the buffer (must free or store in cache).
 uint8_t* fetchPageRaw(const char* bookId, int page, int* outLen, NetErr* err) {
-    String url = bookUrl(bookId) + "/page/" + String(page) + "?quality=80";
+    String url = bookUrl(bookId) + "/page/" + String(page) + "?quality=80&fmt=g4";
     return httpGetToPsram(url, 15000, outLen, err);
 }
 
@@ -1048,25 +1049,29 @@ bool syncProgress(int page) {
 //  PREFETCH TASK (runs on core 0)
 // ═══════════════════════════════════════════════════════════
 
-// One unit of prefetch work: drift check, progress sync, then fetch the
-// pages around the current center. Runs with prefetchPassMutex held.
+// Drift check, if one is pending: fetch the server's copy of the book
+// (position, page count, is_pdf) after an offline restore or a fast open
+// from the library list, and hand it to the main loop, which owns the book
+// state (see applyDriftResult).
+void serverDriftCheck(uint32_t gen) {
+    if (!serverCheckNeeded || !prefetchRunning) return;
+    serverCheckNeeded = false;
+    DriftResult r;
+    if (fetchBookMeta(curBookId, 15000, &r.meta)) {
+        r.gen = gen;
+        xQueueOverwrite(driftQueue, &r);
+    } else {
+        Serial.println("[prefetch] server check failed, using local state");
+    }
+}
+
+// One unit of prefetch work: progress sync, then fetch the pages around the
+// current center, with any drift check right after the two neighbours.
+// Runs with prefetchPassMutex held.
 void prefetchPass() {
     // Snapshot the cache generation: if the book changes (or the cache is
     // cleared) while we're fetching, results for the old state are dropped.
     uint32_t gen = cacheGeneration();
-
-    // Check server for page drift after offline restore
-    if (serverCheckNeeded && prefetchRunning) {
-        serverCheckNeeded = false;
-        DriftResult r;
-        if (fetchBookMeta(curBookId, 15000, &r.meta)) {
-            // Hand the result to the main loop, which owns the book state
-            r.gen = gen;
-            xQueueOverwrite(driftQueue, &r);
-        } else {
-            Serial.println("[prefetch] server check failed, using local state");
-        }
-    }
 
     // Handle progress sync request (non-blocking for main loop)
     if (syncNeeded && prefetchRunning) {
@@ -1082,19 +1087,27 @@ void prefetchPass() {
     char bookId[sizeof(curBookId)];
     strlcpy(bookId, curBookId, sizeof(bookId));
 
-    // Prefetch in order: center, +1, +2, +3, -1, -2
+    // Prefetch in order: center, +1, -1, +2, +3, -2. Both neighbours come
+    // first so either page turn is quick right after opening a book; going
+    // back is rarer, so the rest of the window leans forward.
     int order[PREFETCH_AHEAD + PREFETCH_BEHIND + 1];
     int count = 0;
     order[count++] = center;
-    for (int i = 1; i <= PREFETCH_AHEAD; i++) {
+    if (center + 1 < totalPages) order[count++] = center + 1;
+    if (center - 1 >= 0)         order[count++] = center - 1;
+    for (int i = 2; i <= PREFETCH_AHEAD; i++) {
         if (center + i < totalPages) order[count++] = center + i;
     }
-    for (int i = 1; i <= PREFETCH_BEHIND; i++) {
+    for (int i = 2; i <= PREFETCH_BEHIND; i++) {
         if (center - i >= 0) order[count++] = center - i;
     }
 
     bool allCached = true;
     for (int i = 0; i < count; i++) {
+        // Both neighbours first, so a page turn right after opening a book
+        // doesn't wait on the drift check's request
+        if (i == 3) serverDriftCheck(gen);
+
         // Abort if user moved to a different page, or reading stopped
         if (prefetchCenter != center) { allCached = false; break; }
         if (!prefetchRunning || gen != cacheGeneration()) { allCached = false; break; }
@@ -1104,16 +1117,23 @@ void prefetchPass() {
 
         allCached = false;
 
-        // Fetch
+        // Fetch, and cache it before letting go of the net lock: the main
+        // loop waits on that lock for a page it's missing, then re-checks
+        // the cache, and would otherwise download this same page again.
         int len = 0;
+        uint32_t t0 = millis();
+        netLock();
         uint8_t* data = fetchPageRaw(bookId, pg, &len, nullptr);
+        if (data) cacheStoreIfGen(pg, data, len, center, gen);
+        netUnlock();
         if (data) {
-            cacheStoreIfGen(pg, data, len, center, gen);
-            Serial.printf("[prefetch] cached page %d (%d KB)\n", pg, len / 1024);
+            Serial.printf("[prefetch] cached page %d (%d KB, %u ms)\n", pg, len / 1024,
+                          (unsigned)(millis() - t0));
         }
 
-        vTaskDelay(pdMS_TO_TICKS(50));  // small yield between fetches
+        vTaskDelay(pdMS_TO_TICKS(5));   // small yield between fetches
     }
+    serverDriftCheck(gen);   // if the window was smaller or we stopped early
 
     if (allCached) {
         prefetchDone = true;
@@ -1280,7 +1300,7 @@ void enterShutdown() {
     Serial.println("Entering shutdown...");
 
     stopPrefetch();
-    savePageToFS();         // save page JPEG to flash while cache is valid
+    savePageToFS();         // save page image to flash while cache is valid
     // Best-effort server sync; remember whether the server has our page
     bool synced = syncProgress(curPage) || lastSyncedPage == curPage;
     shutdownWiFi();
@@ -2244,7 +2264,7 @@ bool openBookOffline(int idx) {
     cacheClear();
     beginReading(false);
     requestFullRefresh();
-    drawPageJpg(jpg, len);
+    drawPageImage(jpg, len);
     cacheStore(curPage, jpg, len, curPage);
     displayedPage = curPage;
     trustServerPage = false;      // our saved page wins; pushed when back online
@@ -2256,7 +2276,9 @@ bool openBookOffline(int idx) {
 bool openBook(int idx) {
     libWorkRunning = false;       // stop cover downloads; reading takes over
     state = S_LOADING;
-    showMessage("Opening...", books[idx].title);
+    // A toast, not a full-screen message: the page can't be drawn until the
+    // panel finishes this update, and a full quality refresh is slow
+    libToast("Opening...");
 
     if (!ensureWiFi()) {
         curBookId[0] = '\0';
@@ -2266,24 +2288,40 @@ bool openBook(int idx) {
         return false;
     }
 
-    BookMeta meta;
-    NetErr err;
-    if (!fetchBookMeta(books[idx].id, 30000, &meta, &err)) {
-        curBookId[0] = '\0';
-        enterError("Failed to open", err.msg);
-        return false;
+    // Opened before: the library list has its page count and position, so
+    // skip the metadata request and fetch the page straight away. The worker
+    // then checks the server's copy (drift check), which also fills in
+    // is_pdf, and follows the server if its page differs.
+    bool known = books[idx].total > 0;
+    if (known) {
+        totalPages   = books[idx].total;
+        curBookIsPdf = false;
+        curPage      = constrain(books[idx].page, 0, totalPages - 1);
+    } else {
+        BookMeta meta;
+        NetErr err;
+        if (!fetchBookMeta(books[idx].id, 30000, &meta, &err)) {
+            curBookId[0] = '\0';
+            enterError("Failed to open", err.msg);
+            return false;
+        }
+        totalPages = meta.totalPages;
+        curBookIsPdf = meta.isPdf;
+        curPage    = constrain(meta.currentPage, 0, totalPages - 1);
     }
-    totalPages = meta.totalPages;
-    curBookIsPdf = meta.isPdf;
-    curPage    = constrain(meta.currentPage, 0, totalPages - 1);
 
     strlcpy(curBookId,    books[idx].id,    sizeof(curBookId));
     strlcpy(curBookTitle, books[idx].title,  sizeof(curBookTitle));
 
-    Serial.printf("Book: %s — %d pages, resume %d\n", curBookTitle, totalPages, curPage);
+    Serial.printf("Book: %s — %d pages, resume %d%s\n", curBookTitle, totalPages, curPage,
+                  known ? " (from library)" : "");
 
     cacheClear();
-    beginReading(false);
+    beginReading(known);
+    if (known) {
+        trustServerPage = true;      // the list may be stale: the server's page wins
+        serverCheckNeeded = true;
+    }
 
     // Show page (will fetch directly if not cached yet)
     bool ok = showPage(curPage);
@@ -2319,14 +2357,67 @@ void requestFullRefresh() {
     turnsSinceFullRefresh = FULL_REFRESH_EVERY;
 }
 
-// Draw a full-screen page JPEG plus the battery overlay
-void drawPageJpg(const uint8_t* data, int len) {
+// Pages come in two formats (see the server's get_page_g4):
+//  - "g4": 16 gray levels, 4 bits per pixel, zlib-compressed, ~20 KB.
+//    Used for text pages; ~5x smaller than JPEG, so much faster to download.
+//  - JPEG: PDF and full-page image pages (and old servers).
+#define G4_HDR_LEN 8   // "G4", version 1, 0, width u16 LE, height u16 LE
+
+bool isG4(const uint8_t* data, int len) {
+    return len > G4_HDR_LEN && data[0] == 'G' && data[1] == '4' && data[2] == 1;
+}
+
+// Inflate a g4 page into a reusable PSRAM bitmap. Returns nullptr if it's
+// malformed. Main loop only (static buffers).
+const uint8_t* decodeG4(const uint8_t* data, int len) {
+    static uint8_t* pix = nullptr;
+    static tinfl_decompressor* inflator = nullptr;
+    const size_t pixLen = SCREEN_W * SCREEN_H / 2;
+    int w = data[4] | (data[5] << 8);
+    int h = data[6] | (data[7] << 8);
+    if (w != SCREEN_W || h != SCREEN_H) {
+        Serial.printf("Page: unexpected g4 size %dx%d\n", w, h);
+        return nullptr;
+    }
+    if (!pix) pix = (uint8_t*)ps_malloc(pixLen);
+    // ~11 KB of tables: too big for the loop task's stack
+    if (!inflator) inflator = (tinfl_decompressor*)malloc(sizeof(tinfl_decompressor));
+    if (!pix || !inflator) return nullptr;
+
+    tinfl_init(inflator);
+    size_t inLen = len - G4_HDR_LEN, outLen = pixLen;
+    tinfl_status st = tinfl_decompress(inflator, data + G4_HDR_LEN, &inLen, pix, pix, &outLen,
+                                       TINFL_FLAG_PARSE_ZLIB_HEADER |
+                                       TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+    if (st != TINFL_STATUS_DONE || outLen != pixLen) {
+        Serial.printf("Page: g4 inflate failed (status %d, %u bytes)\n", (int)st, (unsigned)outLen);
+        return nullptr;
+    }
+    return pix;
+}
+
+// Draw a full-screen page (g4 or JPEG) plus the battery overlay
+void drawPageImage(const uint8_t* data, int len) {
     resetFont();
     bool full = curBookIsPdf || turnsSinceFullRefresh >= FULL_REFRESH_EVERY;
     if (full) turnsSinceFullRefresh = 0;
     else      turnsSinceFullRefresh++;
     M5.Display.setEpdMode(full ? epd_quality : epd_text);
-    M5.Display.drawJpg(data, len, 0, 0, SCREEN_W, SCREEN_H);
+    if (isG4(data, len)) {
+        const uint8_t* pix = decodeG4(data, len);
+        if (pix) {
+            M5.Display.pushGrayscaleImage(0, 0, SCREEN_W, SCREEN_H, pix,
+                                          lgfx::color_depth_t::grayscale_4bit,
+                                          TFT_WHITE, TFT_BLACK);
+        } else {
+            M5.Display.fillScreen(TFT_WHITE);
+            M5.Display.setTextSize(3);
+            M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
+            drawCentered("Bad page data", SCREEN_H / 2);
+        }
+    } else {
+        M5.Display.drawJpg(data, len, 0, 0, SCREEN_W, SCREEN_H);
+    }
 
     // Battery percentage overlay (top-left)
     int batt = M5.Power.getBatteryLevel();
@@ -2371,6 +2462,7 @@ bool showPage(int page) {
     uint8_t* data = nullptr;
     int len = 0;
     bool fromCache = false;
+    uint32_t t0 = millis();
 
     // Try cache first (pinned until released below, so the prefetch
     // task can't evict or free it mid-draw)
@@ -2400,7 +2492,10 @@ bool showPage(int page) {
     }
 
     // Display FIRST — this is the priority
-    drawPageJpg(data, len);
+    uint32_t t1 = millis();
+    drawPageImage(data, len);
+    Serial.printf("Page %d: got in %u ms, drawn in %u ms\n", page + 1,
+                  (unsigned)(t1 - t0), (unsigned)(millis() - t1));
 
     curPage = page;
     displayedPage = page;
@@ -2547,6 +2642,7 @@ void handleButtons() {
 // Development aid (build with -DDEBUG_SERIAL_CMDS; also disables light sleep).
 // Commands over USB serial, one per line:
 //   tap X Y     simulate a tap         btn a|b|c   simulate a side button
+//   off         (while reading) save the page and shut down, as when idle
 //   shot        dump the screen: "SHOT w h", then "R<y> <row>" per row as
 //               4-bit hex digits ("W" = all-white row), then "ENDSHOT"
 void debugScreenshot() {
@@ -2583,6 +2679,7 @@ void debugSerialCommands() {
         lastActivity = lastInput = millis();
         int x, y;
         char b;
+        uint32_t t0 = millis();
         if (sscanf(buf, "tap %d %d", &x, &y) == 2) {
             Serial.printf("DBG tap %d %d\n", x, y);
             onTap(x, y);
@@ -2591,7 +2688,13 @@ void debugSerialCommands() {
             if (b == 'a') onBtnA(); else if (b == 'b') onBtnB(); else if (b == 'c') onBtnC();
         } else if (strcmp(buf, "shot") == 0) {
             debugScreenshot();
+            continue;
+        } else if (strcmp(buf, "off") == 0 && state == S_READING) {
+            enterShutdown();   // as after SHUTDOWN_MS idle: save the page, power off
         }
+        // Input-to-screen time: until the e-ink update has finished
+        M5.Display.waitDisplay();
+        Serial.printf("DBG done %u ms\n", (unsigned)(millis() - t0));
     }
 }
 #endif
@@ -2660,7 +2763,7 @@ void setup() {
     if (rd.valid) {
         clearNVSBook();
 
-        // Try instant offline restore from cached page JPEG
+        // Try instant offline restore from the page image saved on flash
         int jpegLen = 0;
         uint8_t* jpegData = loadPageFromFS(rd.bookId, rd.curPage, &jpegLen);
 
@@ -2673,7 +2776,7 @@ void setup() {
 
             // Display cached page immediately
             requestFullRefresh();
-            drawPageJpg(jpegData, jpegLen);
+            drawPageImage(jpegData, jpegLen);
 
             // Store in PSRAM cache for navigation (cacheStore takes ownership)
             cacheStore(curPage, jpegData, jpegLen, curPage);
@@ -2690,7 +2793,7 @@ void setup() {
             return;
         }
 
-        // Cached JPEG missing — fall back to WiFi-based restore
+        // Saved page missing — fall back to WiFi-based restore
         showMessage("Waking up...");
         if (!connectWiFi()) {
             enterWifiError();
