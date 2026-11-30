@@ -8,7 +8,11 @@ E-reader firmware for [M5Paper](https://docs.m5stack.com/en/core/m5paper) (ESP32
 - Fast page turns (`epd_text` refresh) with a periodic full refresh to clear ghosting
 - Two-tier sleep: light sleep at 10s idle, full shutdown at 10min
 - Instant offline restore via LittleFS page cache + NVS metadata
-- Cover thumbnails in library view
+- Library as a 3×3 cover grid with progress bars, a page footer, and a sort/filter dropdown
+  (sort: recently read, recently added, title, author, original publication year, progress;
+  show: all / reading / unread / done). Always starts on "Recently read".
+- Offline library: the book list and covers are saved to flash, shown instantly at boot and
+  refreshed in the background; books that can't open without the server are marked
 - Loading indicator on page cache misses
 - Reading progress sync to the server
 - Error screens that show the actual reason (WiFi, HTTP status + server message, bad response), with retry backoff and light sleep between retries
@@ -27,6 +31,8 @@ E-reader firmware for [M5Paper](https://docs.m5stack.com/en/core/m5paper) (ESP32
 | Tap right third | — | Next page |
 | Tap middle | — | Back to library |
 | Tap a book | Open it | — |
+| Tap the header pill | Open sort / filter menu (tap the selected sort again to flip direction) | — |
+| Tap ◀ Prev / Next ▶ (footer) | Previous / next screen | — |
 | BtnA / BtnC | Previous / next screen | Previous / next page |
 | BtnB | — | Back to library |
 
@@ -76,10 +82,10 @@ This firmware is a client only. You need a compatible server exposing:
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| `GET`  | `/api/books` | `{"books": [...]}` with `id`, `title`, `author`, `current_page` per book |
+| `GET`  | `/api/books` | `{"books": [...]}`, per book: `id`, `title`, `author`, `current_page`, and optionally `total_pages` (0 = unknown), `finished`, `last_read` / `added` (unix seconds), `published` (year) |
 | `GET`  | `/api/books/{id}` | Book metadata: `total_pages` (required), `current_page`, `title`, `is_pdf` (optional) |
 | `GET`  | `/api/books/{id}/page/{n}?quality=80` | Rendered page JPEG (540×960), `n` is 0-based |
-| `GET`  | `/api/books/{id}/cover?w=80&h=110` | Cover thumbnail JPEG |
+| `GET`  | `/api/books/{id}/cover?w=152&h=190` | Cover thumbnail JPEG (fits within w×h) |
 | `POST` | `/api/books/{id}/progress?page=N` | Update reading progress (any 2xx = accepted) |
 
 Notes:
@@ -89,6 +95,12 @@ Notes:
 - Books flagged `is_pdf` always use the slower, higher-quality e-ink refresh.
 
 The server is not part of this repo.
+
+## Development
+
+Building with `-DDEBUG_SERIAL_CMDS` (e.g. `--build-property "compiler.cpp.extra_flags=-DDEBUG_SERIAL_CMDS"`)
+enables serial commands for testing without touching the device: `tap X Y`, `btn a|b|c`, and
+`shot` (dumps the screen as hex rows). It also disables light sleep.
 
 ## License
 
