@@ -4,7 +4,7 @@ E-reader firmware for [M5Paper](https://docs.m5stack.com/en/core/m5paper) (ESP32
 
 ## Features
 
-- PSRAM page cache with background prefetch (±3 pages)
+- PSRAM page cache with background prefetch (3 pages ahead, 2 behind)
 - Fast page turns (`epd_text` refresh) with a periodic full refresh to clear ghosting
 - Two-tier sleep: light sleep at 10s idle, full shutdown at 10min
 - Instant offline restore via LittleFS page cache + NVS metadata
