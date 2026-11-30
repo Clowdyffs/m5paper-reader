@@ -73,6 +73,8 @@ struct CachedPage {
 
 CachedPage pageCache[CACHE_SLOTS];
 SemaphoreHandle_t cacheMutex;
+uint32_t cacheGen = 0;                 // bumped by cacheClear(); guarded by cacheMutex
+SemaphoreHandle_t prefetchPassMutex;   // held by the worker for each unit of work
 TaskHandle_t prefetchTask = NULL;
 volatile int prefetchCenter = -1;
 volatile bool prefetchRunning = false;
@@ -139,6 +141,7 @@ void clearThumbs() {
 
 void initCache() {
     cacheMutex = xSemaphoreCreateMutex();
+    prefetchPassMutex = xSemaphoreCreateMutex();
     for (int i = 0; i < CACHE_SLOTS; i++) {
         pageCache[i].pageNum = -1;
         pageCache[i].data = nullptr;
@@ -188,9 +191,29 @@ int cacheEvictFurthest(int center) {
     return worst;
 }
 
+// Current cache generation. Anything fetched under an older generation
+// belongs to a cache state that has since been cleared.
+uint32_t cacheGeneration() {
+    xSemaphoreTake(cacheMutex, portMAX_DELAY);
+    uint32_t g = cacheGen;
+    xSemaphoreGive(cacheMutex);
+    return g;
+}
+
 // Store page data in cache (cache takes ownership of `data`)
 void cacheStore(int pageNum, uint8_t* data, int len, int center) {
+    cacheStoreIfGen(pageNum, data, len, center, cacheGeneration());
+}
+
+// Like cacheStore(), but drop the page if the cache was cleared since
+// generation `gen` (e.g. a fetch for a book that's no longer open).
+void cacheStoreIfGen(int pageNum, uint8_t* data, int len, int center, uint32_t gen) {
     xSemaphoreTake(cacheMutex, portMAX_DELAY);
+    if (gen != cacheGen) {
+        xSemaphoreGive(cacheMutex);
+        free(data);
+        return;
+    }
     int slot = cacheFind(pageNum);
     if (slot >= 0) {
         // Already cached
@@ -251,6 +274,7 @@ void cacheRelease(const uint8_t* data) {
 // Drop every page. Pages currently borrowed are freed on release.
 void cacheClear() {
     xSemaphoreTake(cacheMutex, portMAX_DELAY);
+    cacheGen++;
     for (int i = 0; i < CACHE_SLOTS; i++) {
         if (pageCache[i].data == nullptr) continue;
         if (pageCache[i].pins > 0) pageCache[i].doomed = true;
@@ -745,99 +769,112 @@ void fetchThumb(int idx) {
 //  PREFETCH TASK (runs on core 0)
 // ═══════════════════════════════════════════════════════════
 
+// One unit of prefetch work: drift check, progress sync, then fetch the
+// pages around the current center. Runs with prefetchPassMutex held.
+void prefetchPass() {
+    // Snapshot the cache generation: if the book changes (or the cache is
+    // cleared) while we're fetching, results for the old state are dropped.
+    uint32_t gen = cacheGeneration();
+
+    // Check server for page drift after offline restore
+    if (serverCheckNeeded && prefetchRunning) {
+        serverCheckNeeded = false;
+        BookMeta meta;
+        if (fetchBookMeta(curBookId, 15000, &meta)) {
+            if (gen != cacheGeneration() || !prefetchRunning) return;  // book changed meanwhile
+            int serverPage = meta.currentPage >= 0 ? meta.currentPage : curPage;
+            if (meta.title[0]) strlcpy(curBookTitle, meta.title, sizeof(curBookTitle));
+            totalPages = meta.totalPages;
+            if (serverPage != curPage) {
+                Serial.printf("[prefetch] page drift: local=%d server=%d\n", curPage, serverPage);
+                curPage = serverPage;
+                prefetchCenter = curPage;
+                cacheClear();
+                gen = cacheGeneration();
+                pageChanged = true;
+            }
+        } else {
+            Serial.println("[prefetch] server check failed, using local state");
+        }
+    }
+
+    // Handle progress sync request (non-blocking for main loop)
+    if (syncNeeded && prefetchRunning) {
+        int pg = syncPage;
+        syncNeeded = false;
+        Serial.printf("[prefetch] syncing progress to page %d\n", pg);
+        syncProgress(pg);
+    }
+
+    if (!prefetchRunning || curBookId[0] == '\0' || prefetchCenter < 0) return;
+
+    int center = prefetchCenter;
+    char bookId[sizeof(curBookId)];
+    strlcpy(bookId, curBookId, sizeof(bookId));
+
+    // Prefetch in order: center, +1, +2, +3, -1, -2
+    int order[PREFETCH_AHEAD + PREFETCH_BEHIND + 1];
+    int count = 0;
+    order[count++] = center;
+    for (int i = 1; i <= PREFETCH_AHEAD; i++) {
+        if (center + i < totalPages) order[count++] = center + i;
+    }
+    for (int i = 1; i <= PREFETCH_BEHIND; i++) {
+        if (center - i >= 0) order[count++] = center - i;
+    }
+
+    bool allCached = true;
+    for (int i = 0; i < count; i++) {
+        // Abort if user moved to a different page, or reading stopped
+        if (prefetchCenter != center) { allCached = false; break; }
+        if (!prefetchRunning || gen != cacheGeneration()) { allCached = false; break; }
+
+        int pg = order[i];
+        if (cacheHas(pg)) continue;  // already cached
+
+        allCached = false;
+
+        // Fetch
+        int len = 0;
+        uint8_t* data = fetchPageRaw(bookId, pg, &len);
+        if (data) {
+            cacheStoreIfGen(pg, data, len, center, gen);
+            Serial.printf("[prefetch] cached page %d (%d KB)\n", pg, len / 1024);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(50));  // small yield between fetches
+    }
+
+    if (allCached) {
+        prefetchDone = true;
+        Serial.println("[prefetch] all pages cached");
+    }
+
+    // Check for sync requests that arrived during prefetch
+    if (syncNeeded && prefetchRunning) {
+        int pg = syncPage;
+        syncNeeded = false;
+        Serial.printf("[prefetch] syncing progress to page %d\n", pg);
+        syncProgress(pg);
+    }
+
+    // WiFi stays on while reading — shut down happens at sleep time
+}
+
+// Long-lived worker task. Created once and never deleted; idles while
+// prefetchRunning is false.
 void prefetchWorker(void* param) {
-    while (prefetchRunning) {
+    for (;;) {
         // Wait for notification (page change) instead of polling
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5000));
 
-        // Check server for page drift after offline restore
-        if (serverCheckNeeded && prefetchRunning) {
-            serverCheckNeeded = false;
-            BookMeta meta;
-            if (fetchBookMeta(curBookId, 15000, &meta)) {
-                int serverPage = meta.currentPage >= 0 ? meta.currentPage : curPage;
-                if (meta.title[0]) strlcpy(curBookTitle, meta.title, sizeof(curBookTitle));
-                totalPages = meta.totalPages;
-                if (serverPage != curPage) {
-                    Serial.printf("[prefetch] page drift: local=%d server=%d\n", curPage, serverPage);
-                    curPage = serverPage;
-                    prefetchCenter = curPage;
-                    cacheClear();
-                    pageChanged = true;
-                }
-            } else {
-                Serial.println("[prefetch] server check failed, using local state");
-            }
-        }
-
-        // Handle progress sync request (non-blocking for main loop)
-        if (syncNeeded && prefetchRunning) {
-            int pg = syncPage;
-            syncNeeded = false;
-            Serial.printf("[prefetch] syncing progress to page %d\n", pg);
-            syncProgress(pg);
-        }
-
-        if (!prefetchRunning || curBookId[0] == '\0' || prefetchCenter < 0) {
-            continue;
-        }
-
-        int center = prefetchCenter;
-
-        // Prefetch in order: center, +1, +2, +3, -1, -2
-        int order[PREFETCH_AHEAD + PREFETCH_BEHIND + 1];
-        int count = 0;
-        order[count++] = center;
-        for (int i = 1; i <= PREFETCH_AHEAD; i++) {
-            if (center + i < totalPages) order[count++] = center + i;
-        }
-        for (int i = 1; i <= PREFETCH_BEHIND; i++) {
-            if (center - i >= 0) order[count++] = center - i;
-        }
-
-        bool allCached = true;
-        for (int i = 0; i < count; i++) {
-            // Abort if user moved to a different page
-            if (prefetchCenter != center) { allCached = false; break; }
-            if (!prefetchRunning) break;
-
-            int pg = order[i];
-            if (cacheHas(pg)) continue;  // already cached
-
-            allCached = false;
-
-            // Fetch
-            int len = 0;
-            uint8_t* data = fetchPageRaw(curBookId, pg, &len);
-            if (data) {
-                cacheStore(pg, data, len, center);
-                Serial.printf("[prefetch] cached page %d (%d KB)\n", pg, len / 1024);
-            }
-
-            vTaskDelay(pdMS_TO_TICKS(50));  // small yield between fetches
-        }
-
-        if (allCached) {
-            prefetchDone = true;
-            Serial.println("[prefetch] all pages cached");
-        }
-
-        // Check for sync requests that arrived during prefetch
-        if (syncNeeded && prefetchRunning) {
-            int pg = syncPage;
-            syncNeeded = false;
-            Serial.printf("[prefetch] syncing progress to page %d\n", pg);
-            syncProgress(pg);
-        }
-
-        // WiFi stays on while reading — shut down happens at sleep time
+        xSemaphoreTake(prefetchPassMutex, portMAX_DELAY);
+        if (prefetchRunning) prefetchPass();
+        xSemaphoreGive(prefetchPassMutex);
     }
-    // Task was asked to stop — clean up and self-delete
-    prefetchTask = NULL;
-    vTaskDelete(NULL);
 }
 
-// Start (or keep) the prefetch worker, centered on curPage, and wake it
+// Start (or resume) the prefetch worker, centered on curPage, and wake it
 void startPrefetch() {
     prefetchCenter = curPage;
     prefetchRunning = true;
@@ -849,15 +886,18 @@ void startPrefetch() {
     if (prefetchTask) xTaskNotifyGive(prefetchTask);
 }
 
+// Pause the worker and wait for any in-flight pass (HTTP request) to end.
+// Max wait covers the longest HTTP timeout used by the worker (15s) plus
+// WiFi connect (~20s). If it still times out, cache generations keep stale
+// results out of the cache.
 void stopPrefetch() {
     prefetchRunning = false;
-    if (prefetchTask) {
-        // Wake the task so it sees prefetchRunning==false and exits
-        xTaskNotifyGive(prefetchTask);
-        // Wait for the task to self-delete (up to 10s for in-flight HTTP to finish)
-        for (int i = 0; i < 200 && prefetchTask != NULL; i++) {
-            delay(50);
-        }
+    if (!prefetchTask) return;
+    xTaskNotifyGive(prefetchTask);
+    if (xSemaphoreTake(prefetchPassMutex, pdMS_TO_TICKS(40000)) == pdTRUE) {
+        xSemaphoreGive(prefetchPassMutex);
+    } else {
+        Serial.println("[prefetch] stop: worker still busy after 40s");
     }
 }
 
