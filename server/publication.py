@@ -70,7 +70,7 @@ class PublicationYears:
 
     # ── resolution ──────────────────────────────────────
 
-    def _overrides(self) -> dict:
+    def overrides(self) -> dict:
         try:
             return json.loads(self.overrides_path.read_text())
         except FileNotFoundError:
@@ -80,12 +80,16 @@ class PublicationYears:
             return {}
 
     def year_for(self, book_id: str, title: str, author: str,
-                 edition_year: Optional[int], overrides: Optional[dict] = None) -> Optional[int]:
-        ov = overrides if overrides is not None else self._overrides()
+                 edition_year: Optional[int], overrides: Optional[dict] = None,
+                 meta: Optional[dict] = None) -> Optional[int]:
+        """`overrides` and `meta` (the book's stored metadata) can be passed
+        in when the caller already has them, to skip reading them again."""
+        ov = overrides if overrides is not None else self.overrides()
         for key in (book_id, title):
             if key in ov:
                 return int(ov[key])
-        meta = self.load_meta(book_id)
+        if meta is None:
+            meta = self.load_meta(book_id)
         pub = meta.get("published")
         if isinstance(pub, int):
             return pub

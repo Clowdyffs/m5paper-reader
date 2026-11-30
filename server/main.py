@@ -26,6 +26,7 @@ import config
 from jellyfin_client import JellyfinClient
 from book_renderer import BookRenderer
 from publication import PublicationYears
+from fsutil import write_atomic
 
 logging.basicConfig(
     level=logging.INFO,
@@ -102,7 +103,15 @@ def _load_meta(book_id: str) -> dict:
 
 
 def _save_meta(book_id: str, data: dict):
-    _meta_path(book_id).write_text(json.dumps(data))
+    # Atomic: a truncated file would make /api/books fail for every book
+    write_atomic(_meta_path(book_id), json.dumps(data))
+
+
+async def _book_file(book_id: str) -> Path:
+    """The book's file in the local cache, downloaded from Jellyfin if needed."""
+    cache = Path(config.CACHE_DIR) / "books"
+    cache.mkdir(parents=True, exist_ok=True)
+    return await jf.download_book(book_id, cache)
 
 
 def _iso_to_unix(s: Optional[str]) -> int:
@@ -141,15 +150,18 @@ def _last_read(book_id: str, item: dict, meta: dict, current_page: int) -> int:
     return 0
 
 
-def _ticks_to_page(item: dict, total_pages: int) -> int:
-    """Convert Jellyfin UserData ticks back to a page number."""
-    ud = item.get("UserData", {})
-    ticks = ud.get("PlaybackPositionTicks", 0)
-    run_ticks = item.get("RunTimeTicks", 0)
-    if ticks <= 0 or run_ticks <= 0:
+def _page_from_ticks(ticks: int, run_ticks: int, total_pages: int) -> int:
+    """Convert a Jellyfin playback position (ticks of run_ticks) to a page number."""
+    if ticks <= 0 or run_ticks <= 0 or total_pages <= 0:
         return 0
     fraction = ticks / run_ticks
     return max(0, min(round(fraction * total_pages), total_pages - 1))
+
+
+def _ticks_to_page(item: dict, total_pages: int) -> int:
+    """Page number from a Jellyfin item's UserData."""
+    ticks = item.get("UserData", {}).get("PlaybackPositionTicks", 0)
+    return _page_from_ticks(ticks, item.get("RunTimeTicks", 0), total_pages)
 
 
 async def _sync_progress_to_jellyfin(book_id: str, page: int, total_pages: int):
@@ -197,14 +209,14 @@ async def list_books():
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Jellyfin error: {e}")
 
-    overrides = pubyears._overrides()
+    overrides = pubyears.overrides()
     books = []
     for item in items:
         # Read progress from Jellyfin UserData (included in response)
         book_id = item["Id"]
         meta = _load_meta(book_id)
         total = meta.get("total_pages", 0)
-        current_page = _ticks_to_page(item, total) if total > 0 else 0
+        current_page = _ticks_to_page(item, total)
         title = item.get("Name", "Untitled")
         author = _author(item)
 
@@ -220,7 +232,8 @@ async def list_books():
                 "last_read": _last_read(book_id, item, meta, current_page),
                 "added": _iso_to_unix(item.get("DateCreated")),
                 "published": pubyears.year_for(book_id, title, author,
-                                               item.get("ProductionYear"), overrides) or 0,
+                                               item.get("ProductionYear"), overrides,
+                                               meta) or 0,
             }
         )
 
@@ -242,11 +255,8 @@ async def get_book_detail(book_id: str):
         raise HTTPException(status_code=404, detail="Book not found")
 
     # Download if not cached
-    cache = Path(config.CACHE_DIR) / "books"
-    cache.mkdir(parents=True, exist_ok=True)
-
     try:
-        book_path = await jf.download_book(book_id, cache)
+        book_path = await _book_file(book_id)
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Download error: {e}")
 
@@ -320,10 +330,7 @@ async def get_page(
         renderer.get_page_count(book_id)
     except ValueError:
         # Not yet prepared — trigger preparation
-        cache = Path(config.CACHE_DIR) / "books"
-        cache.mkdir(parents=True, exist_ok=True)
-        book_path = await jf.download_book(book_id, cache)
-        renderer.prepare_book(book_id, book_path)
+        renderer.prepare_book(book_id, await _book_file(book_id))
 
     media_type = "image/jpeg"
     try:
@@ -363,13 +370,9 @@ async def get_progress(book_id: str):
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Jellyfin error: {e}")
 
-    ticks = jf_data.get("PlaybackPositionTicks", 0) if jf_data else 0
-    run_ticks = jf_data.get("_RunTimeTicks", 0) if jf_data else 0
-
-    page = 0
-    if ticks > 0 and run_ticks > 0 and total > 0:
-        page = max(0, min(round((ticks / run_ticks) * total), total - 1))
-
+    jf_data = jf_data or {}
+    page = _page_from_ticks(jf_data.get("PlaybackPositionTicks", 0),
+                            jf_data.get("_RunTimeTicks", 0), total)
     return {"page": page, "total_pages": total}
 
 
@@ -379,13 +382,12 @@ async def update_progress(book_id: str, page: int = Query(..., ge=0)):
     Update reading progress. Writes directly to Jellyfin.
     """
     # Get total_pages from renderer or local metadata
+    stored = _load_meta(book_id)
     try:
         total = renderer.get_page_count(book_id)
     except ValueError:
-        meta = _load_meta(book_id)
-        total = meta.get("total_pages", 0)
+        total = stored.get("total_pages", 0)
 
-    stored = _load_meta(book_id)
     stored["last_read"] = int(time.time())
     if total > 0:
         stored["total_pages"] = total

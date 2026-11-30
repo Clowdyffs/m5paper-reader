@@ -12,6 +12,7 @@ progress. The API it serves is described in the [main README](../README.md#serve
 | `book_renderer.py` | EPUB/PDF pagination and page rendering, page cache |
 | `publication.py` | Original publication year lookup (override file, Wikidata, Jellyfin) |
 | `config.py` | Layout settings; connection settings come from the environment |
+| `fsutil.py` | Atomic file writes |
 
 ## Run locally
 
