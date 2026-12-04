@@ -9,8 +9,9 @@ E-reader firmware for [M5Paper](https://docs.m5stack.com/en/core/m5paper) (ESP32
   its GLR16 mode (no flashing), with a full refresh every 5 turns to clear ghosting
 - Two-tier sleep: light sleep as soon as the next pages are downloaded and progress is synced
   (waking adds ~20 ms to a page turn), full shutdown after 10 min idle
-- Battery level shown on pages only when it's low (≤ 20 %), from averaged readings at quiet
-  moments and a Li-ion discharge curve
+- Battery level shown on pages once it's at or below 50 %. Without a fuel gauge, the level
+  combines counted use (time awake, asleep and on WiFi) with voltage readings in a small
+  Kalman filter that learns the ADC's offset and the cell's capacity (see `battery.h`)
 - Instant offline restore via LittleFS page cache + NVS metadata
 - Library as a 3×3 cover grid with progress bars, a page footer, and a sort/filter dropdown
   (sort: recently read, recently added, title, author, original publication year, progress;
