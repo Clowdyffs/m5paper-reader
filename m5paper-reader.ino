@@ -3,15 +3,16 @@
  *
  * Features:
  *   - PSRAM page cache with background prefetch (3 pages ahead, 2 behind)
- *   - Fast page turns (epd_text) with periodic full refresh
- *   - Two-tier sleep: light sleep at 10s, true shutdown at 10min
+ *   - Fast page turns (pages written straight to the IT8951, GLR16 update)
+ *     with a full refresh every 5 turns
+ *   - Two-tier sleep: light sleep once background work is done, shutdown at 10min
  *   - Instant offline restore via LittleFS page cache + NVS metadata
  *   - Cover thumbnails in library view
  *   - Loading indicator on page cache misses
  *   - Reading progress sync to the book server
  *   - Specific error messages, retry backoff with sleep between retries
  *
- * Libraries: M5Unified (>= 0.2.5), M5GFX (>= 0.2.7), ArduinoJson (>= 7)
+ * Libraries: M5Unified (>= 0.2.5), M5GFX (0.2.19; see it8951), ArduinoJson (>= 7)
  * Board:     M5Paper, PSRAM: Enabled, Partition Scheme: Default (16MB)
  *            (see README for full board settings)
  */
@@ -30,6 +31,7 @@
 #include <miniz.h>          // ESP32 ROM inflate (tinfl)
 #include <esp_netif_net_stack.h>
 #include <lwip/dhcp.h>
+#include <lgfx/v1/panel/Panel_IT8951.hpp>   // see it8951 (direct page writes)
 
 // ═══════════════════════════════════════════════════════════
 //  CONFIG
@@ -46,14 +48,21 @@ const int   SERVER_PORT = CFG_SERVER_PORT;
 
 #define ZONE_PREV   (SCREEN_W / 3)       // left third
 #define ZONE_NEXT   (SCREEN_W * 2 / 3)   // right third
+#define ZONE_LIB_H  160                  // top of the middle third: back to the library
 
 #define DEBOUNCE_MS     200
-#define IDLE_SLEEP_MS   10000   // light sleep after 10s idle
+#define SYNC_DELAY_MS   1000    // sync progress after this long without input
+#define SLEEP_SETTLE_MS 1000    // light sleep no sooner than this after input...
+#define IDLE_SLEEP_MS   10000   // ...once background work is done, or after this anyway
+#define READING_SLEEP_MAX_MS 30000   // (reading: page downloads/sync stuck this long)
 #define SHUTDOWN_MS     600000  // shutdown after 10 min idle
 #define PREFETCH_AHEAD  3       // cache N pages forward
 #define PREFETCH_BEHIND 2       // cache N pages backward
 #define CACHE_SLOTS     8       // total PSRAM cache slots
-#define FULL_REFRESH_EVERY 10   // page turns between full (quality) e-ink refreshes
+#define FULL_REFRESH_EVERY 5    // page turns between full (quality) e-ink refreshes
+
+#define BATT_SHOW_PCT   20      // show the battery level on pages at or below this
+#define BATT_HIDE_PCT   25      // ...until it's back above this (charging)
 
 // Library: 3×3 cover grid
 #define HDR_H           64      // header height (title + sort pill)
@@ -122,6 +131,7 @@ SemaphoreHandle_t prefetchPassMutex;   // held by the worker for each unit of wo
 TaskHandle_t prefetchTask = NULL;
 volatile int prefetchCenter = -1;
 volatile bool prefetchRunning = false;
+volatile bool workerBusy = false;      // the worker is in a pass (downloading, syncing)
 volatile bool prefetchDone = true;     // all pages cached for current center
 volatile bool progressSynced = true;   // current page synced to server
 volatile bool syncNeeded = false;      // signal prefetch worker to sync
@@ -391,6 +401,7 @@ int   displayedPage = -1;   // page currently on screen (-1 = none, e.g. error s
 int   waitingPage   = -1;   // page that failed to load and the user still wants
 bool  curBookIsPdf  = false;
 int   turnsSinceFullRefresh = FULL_REFRESH_EVERY;   // first page is always a full refresh
+                                                    // (then every FULL_REFRESH_EVERY-th turn)
 NetErr pageErr;             // why the last page load failed (main loop only)
 
 unsigned long lastInput   = 0;
@@ -1381,8 +1392,10 @@ void prefetchWorker(void* param) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5000));
 
         xSemaphoreTake(prefetchPassMutex, portMAX_DELAY);
+        workerBusy = true;
         if (prefetchRunning)     prefetchPass();
         else if (libWorkRunning) libraryPass();
+        workerBusy = false;
         xSemaphoreGive(prefetchPassMutex);
     }
 }
@@ -1435,6 +1448,43 @@ void stopPrefetch() {
 // ═══════════════════════════════════════════════════════════
 //  POWER MANAGEMENT
 // ═══════════════════════════════════════════════════════════
+
+// Battery level. The M5Paper reads the cell through a divider on GPIO 35.
+// M5Unified's getBatteryLevel() takes one ADC sample and maps 3.3–4.1 V
+// linearly to 0–100 %, so a nearly empty cell (~3.7 V) shows ~50 %, and a
+// sample taken while WiFi or the e-ink is drawing current reads low. So:
+// average many samples, only at quiet moments (boot, waking from light
+// sleep), smooth across readings, and convert with a Li-ion discharge curve.
+// The level is only shown on pages when it's low (see drawPageImage).
+int  battMv    = 0;       // smoothed quiet voltage, 0 = no reading yet
+bool battShown = false;   // low: draw the level on pages
+
+int battPercent(int mv) {
+    // Resting voltage of a single Li-ion cell at each 5 % step, 100 % first
+    static const int16_t curve[] = { 4200, 4150, 4110, 4080, 4020, 3980, 3950, 3910, 3870, 3850,
+                                     3840, 3820, 3800, 3790, 3770, 3750, 3730, 3710, 3690, 3610, 3270 };
+    const int n = sizeof(curve) / sizeof(curve[0]);
+    if (mv >= curve[0]) return 100;
+    for (int i = 1; i < n; i++) {
+        if (mv >= curve[i]) {
+            int pct = (n - 1 - i) * 5;
+            return pct + 5 * (mv - curve[i]) / (curve[i - 1] - curve[i]);
+        }
+    }
+    return 0;
+}
+
+void sampleBattery() {
+    int32_t sum = 0;
+    const int samples = 16;
+    for (int i = 0; i < samples; i++) sum += M5.Power.getBatteryVoltage();
+    int mv = sum / samples;
+    if (mv <= 0) return;
+    battMv = battMv ? (battMv * 3 + mv) / 4 : mv;
+    int pct = battPercent(battMv);
+    if (pct <= BATT_SHOW_PCT)      battShown = true;
+    else if (pct > BATT_HIDE_PCT)  battShown = false;
+}
 
 // Configure GPIO wake sources for light sleep
 void configureGpioWake() {
@@ -1613,6 +1663,7 @@ void enterLightSleep() {
     }
 
     Serial.println("Woke from light sleep (user input)");
+    sampleBattery();   // radio off, panel idle: a quiet moment (< 1 ms)
 
     lastActivity = millis();
     lastInput = millis();
@@ -2461,6 +2512,24 @@ void pollLibrary() {
     if (!coverRefreshPending) saveOneCover();
 }
 
+// Work light sleep would cut off (it stops the worker and the radio)
+bool backgroundWorkPending() {
+    if (workerBusy) return true;
+    if (state == S_READING) {
+        return !prefetchDone || !progressSynced || syncNeeded || serverCheckNeeded
+            || uxQueueMessagesWaiting(driftQueue) > 0;
+    }
+    if (state == S_LIBRARY) {
+        if (coverRefreshPending || uxQueueMessagesWaiting(libListQueue) > 0
+            || uxQueueMessagesWaiting(coverQueue) > 0) return true;
+        if (libWorkRunning && (libRefreshWanted || coverWantNext < coverWantCount)) return true;
+        for (int i = 0; i < bookCount; i++) {
+            if (books[i].coverUnsaved) return true;
+        }
+    }
+    return false;
+}
+
 void initLibrary() {
     coverWantMutex = xSemaphoreCreateMutex();
     libListQueue = xQueueCreate(1, sizeof(LibListMsg));
@@ -2582,9 +2651,10 @@ void kickPrefetch() {
     if (prefetchTask) xTaskNotifyGive(prefetchTask);
 }
 
-// E-ink refresh policy for pages: text mode (fast, little flashing) for
-// normal page turns, with a full quality refresh every FULL_REFRESH_EVERY
-// turns to clear ghosting, on book open/restore, and always for PDFs.
+// E-ink refresh policy for pages: GLR16 (no flashing, see it8951 below) for
+// normal page turns, with a full quality refresh (GC16, flashes) every
+// FULL_REFRESH_EVERY turns to clear ghosting, on book open/restore, and
+// always for PDFs. Both take the same ~460 ms.
 void requestFullRefresh() {
     turnsSinceFullRefresh = FULL_REFRESH_EVERY;
 }
@@ -2628,16 +2698,104 @@ const uint8_t* decodeG4(const uint8_t* data, int len) {
     return pix;
 }
 
-// Draw a full-screen page (g4 or JPEG) plus the battery overlay
+// Direct IT8951 access, for two things M5GFX doesn't offer:
+//  - Writing a 4-bit image as is. pushGrayscaleImage() expands every pixel
+//    to RGB, dithers it and packs it back into 4 bits (~320 ms a page). g4
+//    rows already are the IT8951's 4bpp load format (left pixel in the high
+//    nibble, 0 = black), so they go straight from the decode buffer (~60 ms).
+//  - The GLR16 update mode (M5GFX maps only GC16/GL16/DU/DU4). It takes the
+//    same ~460 ms as GL16 and ghosted a little less in a blind test on this
+//    panel (GLD16 was clearly worse), so normal page turns use it.
+// The panel helpers needed are private members of lgfx::Panel_IT8951. An
+// explicit template instantiation may name private members, and the friend
+// function it defines hands out the member pointer. Written against M5GFX
+// 0.2.19: if a signature changes, this stops compiling rather than misbehaving.
+namespace it8951 {
+using Panel = lgfx::Panel_IT8951;
+
+template <typename Tag, typename Tag::type Member>
+struct Grant { friend typename Tag::type get(Tag) { return Member; } };
+
+#define IT8951_PRIVATE(name, ...)                                                   \
+    struct name##_tag { using type = __VA_ARGS__; friend type get(name##_tag); };  \
+    template struct Grant<name##_tag, &Panel::name>;
+
+IT8951_PRIVATE(_set_area,      bool (Panel::*)(uint32_t, uint32_t, uint32_t, uint32_t))
+IT8951_PRIVATE(_wait_busy,     bool (Panel::*)(uint32_t))
+IT8951_PRIVATE(_write_command, bool (Panel::*)(uint16_t))
+IT8951_PRIVATE(_write_args,    bool (Panel::*)(uint16_t, uint16_t*, int32_t))
+IT8951_PRIVATE(_range_new,     lgfx::range_rect_t Panel::*)   // drawn, not yet shown
+IT8951_PRIVATE(_range_old,     lgfx::range_rect_t Panel::*)   // last update started
+IT8951_PRIVATE(_tar_memaddr,   uint32_t Panel::*)             // image buffer address
+#undef IT8951_PRIVATE
+
+const uint16_t CMD_LD_IMG_END   = 0x0022;
+const uint16_t CMD_DPY_BUF_AREA = 0x0037;
+const uint16_t MODE_GLR16       = 4;
+
+Panel* panel() { return static_cast<Panel*>(M5.Display.getPanel()); }
+
+// Write a full-screen 4bpp image (SCREEN_W / 2 bytes a row, top row first)
+// into the image buffer. Like M5GFX's own writes, it first waits for an
+// update still running over the same area. Assumes display rotation 0.
+bool pushPage4(const uint8_t* pix) {
+    const int rowBytes = SCREEN_W / 2;
+    static uint8_t* row = nullptr;   // "write data" preamble + one row
+    if (!row) {
+        row = (uint8_t*)heap_caps_malloc(rowBytes + 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        if (!row) return false;
+        row[0] = row[1] = 0;
+    }
+    Panel* p = panel();
+    lgfx::IBus* bus = p->getBus();
+    M5.Display.startWrite();
+    (p->*get(_set_area_tag{}))(0, 0, SCREEN_W, SCREEN_H);
+    for (int y = 0; y < SCREEN_H; y++) {
+        memcpy(row + 2, pix + y * rowBytes, rowBytes);
+        if (!(p->*get(_wait_busy_tag{}))(4096)) {   // controller stuck: don't wait 4 s a row
+            Serial.println("IT8951: busy timeout, page write abandoned");
+            break;
+        }
+        bus->writeBytes(row, rowBytes + 2, true, false);
+    }
+    (p->*get(_write_command_tag{}))(CMD_LD_IMG_END);
+    M5.Display.endWrite();
+    return true;
+}
+
+// Start an update of everything drawn since the last one, as M5GFX's
+// display() does, but in any IT8951 update mode. Only used for full pages
+// (M5GFX also widens updates narrower than 4 px, which can hang the IT8951).
+void display(uint16_t mode) {
+    Panel* p = panel();
+    lgfx::range_rect_t& pending = p->*get(_range_new_tag{});
+    if (pending.empty()) return;
+    uint32_t addr = p->*get(_tar_memaddr_tag{});
+    uint16_t args[7] = {
+        (uint16_t)pending.left, (uint16_t)pending.top,
+        (uint16_t)(pending.right - pending.left + 1), (uint16_t)(pending.bottom - pending.top + 1),
+        mode, (uint16_t)addr, (uint16_t)(addr >> 16),
+    };
+    M5.Display.startWrite();
+    p->*get(_range_old_tag{}) = pending;   // later writes there wait for this update
+    (p->*get(_write_args_tag{}))(CMD_DPY_BUF_AREA, args, 7);
+    pending.left = pending.top = INT16_MAX;
+    pending.right = pending.bottom = 0;
+    M5.Display.endWrite();
+}
+}  // namespace it8951
+
+// Draw a full-screen page (g4 or JPEG), plus the battery level when it's low
 void drawPageImage(const uint8_t* data, int len) {
     resetFont();
-    bool full = curBookIsPdf || turnsSinceFullRefresh >= FULL_REFRESH_EVERY;
+    bool full = curBookIsPdf || ++turnsSinceFullRefresh >= FULL_REFRESH_EVERY;
     if (full) turnsSinceFullRefresh = 0;
-    else      turnsSinceFullRefresh++;
     M5.Display.setEpdMode(full ? epd_quality : epd_text);
     if (isG4(data, len)) {
         const uint8_t* pix = decodeG4(data, len);
-        if (pix) {
+        if (pix && it8951::pushPage4(pix)) {
+            // written
+        } else if (pix) {
             M5.Display.pushGrayscaleImage(0, 0, SCREEN_W, SCREEN_H, pix,
                                           lgfx::color_depth_t::grayscale_4bit,
                                           TFT_WHITE, TFT_BLACK);
@@ -2651,16 +2809,18 @@ void drawPageImage(const uint8_t* data, int len) {
         M5.Display.drawJpg(data, len, 0, 0, SCREEN_W, SCREEN_H);
     }
 
-    // Battery percentage overlay (top-left)
-    int batt = M5.Power.getBatteryLevel();
-    char battStr[8];
-    snprintf(battStr, sizeof(battStr), "%d%%", batt);
-    M5.Display.setTextSize(2);
-    M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
-    M5.Display.fillRect(0, 0, 60, 22, TFT_WHITE);
-    M5.Display.drawString(battStr, 4, 4);
+    // Battery level (top-left), only when it's getting low
+    if (battShown) {
+        char battStr[8];
+        snprintf(battStr, sizeof(battStr), "%d%%", battPercent(battMv));
+        M5.Display.setTextSize(2);
+        M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
+        M5.Display.fillRect(0, 0, 60, 22, TFT_WHITE);
+        M5.Display.drawString(battStr, 4, 4);
+    }
 
-    M5.Display.display();
+    if (full) M5.Display.display();
+    else      it8951::display(it8951::MODE_GLR16);
 }
 
 // Small status text in the top-right corner (partial, fast refresh)
@@ -2676,7 +2836,7 @@ void drawStatusBadge(const char* text) {
 
 // A page failed to load: keep the old page with a "Load failed" badge, or
 // if nothing is on screen, show a full-screen error. Tap zones are
-// unchanged: left/right retry (see turnPage), middle goes to the library.
+// unchanged: left/right retry (see turnPage), top middle goes to the library.
 void showPageLoadFailed(int page) {
     waitingPage = page;
     Serial.printf("Page %d/%d [LOAD FAILED] %s\n", page + 1, totalPages, pageErr.msg);
@@ -2684,7 +2844,7 @@ void showPageLoadFailed(int page) {
         drawStatusBadge("Load failed");
     } else {
         showError("Couldn't load page", pageErr.msg,
-                  "Tap left/right to retry | middle for library");
+                  "Tap left/right to retry | top middle: library");
     }
 }
 
@@ -2830,10 +2990,10 @@ void onTap(int x, int y) {
             onLibraryTap(x, y);
             break;
         case S_READING:
-            if      (x < ZONE_PREV) turnPage(-1);
-            else if (x > ZONE_NEXT) turnPage(+1);
-            else                     backToLibrary();
-            break;
+            if      (x < ZONE_PREV)  turnPage(-1);
+            else if (x > ZONE_NEXT)  turnPage(+1);
+            else if (y < ZONE_LIB_H) backToLibrary();
+            break;   // rest of the middle: nothing (no accidental exits)
         case S_ERROR:
             state = S_BOOT;
             break;
@@ -3030,6 +3190,7 @@ void setup() {
     Serial.printf("Heap: %u  PSRAM: %u\n", (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
 
     initCache();
+    sampleBattery();          // before the radio is on
     WiFi.persistent(false);   // we pass the credentials every time: don't write them to flash
     WiFi.onEvent(onWiFiEvent);
     loadWifiAp();
@@ -3054,15 +3215,13 @@ void setup() {
             strlcpy(curBookTitle, rd.bookTitle, sizeof(curBookTitle));
             curPage = rd.curPage;
             totalPages = rd.totalPages;
+            beginReading(rd.synced);    // re-sync if the server never got this page
 
-            // Display cached page immediately
-            requestFullRefresh();
+            // Display cached page immediately (beginReading asked for a full refresh)
             drawPageImage(pageData, pageLen);
 
             // Store in PSRAM cache for navigation (cacheStore takes ownership)
             cacheStore(curPage, pageData, pageLen, curPage);
-
-            beginReading(rd.synced);    // re-sync if the server never got this page
             displayedPage = curPage;
             trustServerPage = rd.synced;
             serverCheckNeeded = true;   // check server for page drift
@@ -3194,9 +3353,9 @@ void loop() {
         if (showPage(waitingPage)) kickPrefetch();
     }
 
-    // Eager progress sync ~2s after last input (offloaded to prefetch worker)
+    // Eager progress sync shortly after the last input (offloaded to prefetch worker)
     if (state == S_READING && !progressSynced
-        && millis() - lastActivity > 2000) {
+        && millis() - lastActivity > SYNC_DELAY_MS) {
         if (prefetchTask) {
             syncPage = curPage;
             syncNeeded = true;
@@ -3208,13 +3367,13 @@ void loop() {
         }
     }
 
-    // Light sleep: idle 10s AND (not reading OR both flags done OR force at 30s)
+    // Light sleep as soon as the background work is done: waking takes ~20 ms
+    // and acts on the input that woke us, while staying up keeps the radio on
 #ifndef DEBUG_SERIAL_CMDS
-    if (state != S_ERROR && millis() - lastActivity > IDLE_SLEEP_MS) {
-        if (state != S_READING || (prefetchDone && progressSynced)
-            || millis() - lastActivity > 30000) {
-            enterLightSleep();
-        }
+    unsigned long idle = millis() - lastActivity;
+    if (state != S_ERROR && idle > SLEEP_SETTLE_MS) {
+        unsigned long maxAwake = state == S_READING ? READING_SLEEP_MAX_MS : IDLE_SLEEP_MS;
+        if (!backgroundWorkPending() || idle > maxAwake) enterLightSleep();
     }
 #endif
 

@@ -5,8 +5,12 @@ E-reader firmware for [M5Paper](https://docs.m5stack.com/en/core/m5paper) (ESP32
 ## Features
 
 - PSRAM page cache with background prefetch (3 pages ahead, 2 behind)
-- Fast page turns (`epd_text` refresh) with a periodic full refresh to clear ghosting
-- Two-tier sleep: light sleep at 10s idle, full shutdown at 10min
+- Fast page turns (~0.57 s): pages are written straight to the e-ink controller and shown with
+  its GLR16 mode (no flashing), with a full refresh every 5 turns to clear ghosting
+- Two-tier sleep: light sleep as soon as the next pages are downloaded and progress is synced
+  (waking adds ~20 ms to a page turn), full shutdown after 10 min idle
+- Battery level shown on pages only when it's low (≤ 20 %), from averaged readings at quiet
+  moments and a Li-ion discharge curve
 - Instant offline restore via LittleFS page cache + NVS metadata
 - Library as a 3×3 cover grid with progress bars, a page footer, and a sort/filter dropdown
   (sort: recently read, recently added, title, author, original publication year, progress;
@@ -30,7 +34,7 @@ E-reader firmware for [M5Paper](https://docs.m5stack.com/en/core/m5paper) (ESP32
 |-------|---------|---------|
 | Tap left third | — | Previous page |
 | Tap right third | — | Next page |
-| Tap middle | — | Back to library |
+| Tap top middle | — | Back to library (the rest of the middle does nothing) |
 | Tap a book | Open it | — |
 | Tap the header pill | Open sort / filter menu (tap the selected sort again to flip direction) | — |
 | Tap ◀ Prev / Next ▶ (footer) | Previous / next screen | — |
@@ -44,7 +48,7 @@ On an error screen, a tap retries immediately.
 Tested with:
 
 - [M5Unified](https://github.com/m5stack/M5Unified) 0.2.13 (≥ 0.2.5 should work)
-- [M5GFX](https://github.com/m5stack/M5GFX) 0.2.19 (≥ 0.2.7 should work)
+- [M5GFX](https://github.com/m5stack/M5GFX) 0.2.19 (the firmware uses some of its IT8951 driver internals; another version may not compile)
 - [ArduinoJson](https://arduinojson.org/) 7.4.3 (**≥ 7.0 required**)
 - M5Stack board package (`m5stack:esp32`) 3.2.5
 
