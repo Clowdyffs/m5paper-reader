@@ -90,7 +90,7 @@ The firmware needs a server exposing:
 | `GET`  | `/api/books` | `{"books": [...]}`, per book: `id`, `title`, `author`, `current_page`, and optionally `total_pages` (0 = unknown), `finished`, `last_read` / `added` (unix seconds), `published` (year) |
 | `GET`  | `/api/books/{id}` | Book metadata: `total_pages` (required), `current_page`, `title`, `is_pdf` (optional) |
 | `GET`  | `/api/books/{id}/page/{n}?quality=80&fmt=g4` | Rendered page (540×960), `n` is 0-based: g4 (below) or JPEG |
-| `GET`  | `/api/books/{id}/cover?w=152&h=190` | Cover thumbnail JPEG (fits within w×h) |
+| `GET`  | `/api/books/{id}/cover?w=152&h=212` | Cover thumbnail JPEG (fits within w×h) |
 | `POST` | `/api/books/{id}/progress?page=N` | Update reading progress (any 2xx = accepted) |
 
 Notes:

@@ -70,12 +70,17 @@ const int   SERVER_PORT = CFG_SERVER_PORT;
 #define GRID_COLS       3
 #define GRID_PER_PAGE   9
 #define GRID_X0         22
-#define GRID_Y0         80
-#define CELL_W          152     // cover width (also requested from the server)
+#define GRID_Y0         76
+#define CELL_W          152     // cover box width (also requested from the server)
 #define CELL_GAP_X      19
-#define COVER_H         190
-#define CELL_H          252     // cover + 2-line title + progress bar
-#define CELL_GAP_Y      12
+#define COVER_H         212     // cover box height; covers fit inside, bottom-aligned
+#define BAR_GAP         3       // cover -> progress bar
+#define BAR_H           4
+#define TITLE_GAP       5       // progress bar -> title
+#define TITLE_LINE_H    20
+#define CELL_H          (COVER_H + BAR_GAP + BAR_H + TITLE_GAP + 2 * TITLE_LINE_H + 3)
+#define CELL_GAP_Y      8
+#define GRAY_LIGHT      0xC8C8C8u   // 200 = one solid panel level (no dither)
 #define PILL_MAX_TEXT_W 260
 
 // Library: sort/filter dropdown
@@ -91,7 +96,7 @@ const int   SERVER_PORT = CFG_SERVER_PORT;
 // Library: storage
 #define LIB_FILE        "/lib.json"
 #define LIB_TMP_FILE    "/lib.tmp"
-#define COVER_DIR       "/covers"
+#define COVER_DIR       "/covers212"     // name carries COVER_H: a new size re-downloads
 #define COVER_RAM_MAX   45              // covers kept in PSRAM (~5 screens)
 #define COVER_WANT_MAX  18              // covers queued for download (2 screens)
 #define COVER_BATCH_MAX_MS 1500         // show the covers we have if the rest are slow
@@ -1970,24 +1975,79 @@ void cleanupCoversFS() {
     for (int i = 0; i < n; i++) LittleFS.remove(String(COVER_DIR "/") + stale[i]);
 }
 
+// Delete cover folders left by older cover sizes (the folder name carries COVER_H)
+void purgeOldCoverDirs() {
+    for (;;) {
+        File root = LittleFS.open("/");
+        if (!root || !root.isDirectory()) return;
+        String dir;
+        for (File f = root.openNextFile(); f; f = root.openNextFile()) {
+            String name = "/" + String(f.name());
+            if (f.isDirectory() && name.startsWith("/covers") && name != COVER_DIR) { dir = name; break; }
+        }
+        root.close();
+        if (dir.isEmpty()) return;
+        for (;;) {   // remove in batches: deleting while listing skips entries
+            String names[32];
+            int n = 0;
+            File d = LittleFS.open(dir);
+            for (File f = d.openNextFile(); f && n < 32; f = d.openNextFile()) names[n++] = f.name();
+            d.close();
+            if (n == 0) break;
+            for (int i = 0; i < n; i++) LittleFS.remove(dir + "/" + names[i]);
+        }
+        if (!LittleFS.rmdir(dir)) return;
+    }
+}
+
 // Decoded covers: decoding the JPEG is ~2/3 of the cost of drawing one, so
-// covers for the current and next screen are kept decoded (29 KB each)
+// covers for the current and next screen are kept decoded (up to 32 KB each)
 // and the next screen's are prepared while the panel is refreshing.
 void freeCoverPix(int bi) {
     delete books[bi].coverPix;
     books[bi].coverPix = nullptr;
 }
 
+// Pixel size of a JPEG from its SOF header. Leaves w/h alone on failure.
+bool jpegSize(const uint8_t* d, int len, int* w, int* h) {
+    if (!d || len < 4 || d[0] != 0xFF || d[1] != 0xD8) return false;
+    int i = 2;
+    while (i + 9 < len) {
+        if (d[i] != 0xFF) return false;
+        uint8_t m = d[i + 1];
+        if (m == 0xFF) { i++; continue; }   // fill byte
+        if (m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC) {
+            int hh = d[i + 5] << 8 | d[i + 6], ww = d[i + 7] << 8 | d[i + 8];
+            if (ww <= 0 || hh <= 0) return false;
+            *w = ww; *h = hh;
+            return true;
+        }
+        i += 2 + (d[i + 2] << 8 | d[i + 3]);
+    }
+    return false;
+}
+
+// Size the cover is drawn at: the JPEG's own size (the server fits it in
+// CELL_W x COVER_H), or the whole box if unknown
+void coverSize(const Book& b, int* w, int* h) {
+    *w = CELL_W; *h = COVER_H;
+    if (b.coverPix) { *w = b.coverPix->width(); *h = b.coverPix->height(); }
+    else if (b.cover) jpegSize(b.cover, b.coverLen, w, h);
+    *w = min(*w, CELL_W); *h = min(*h, COVER_H);
+}
+
 bool decodeCoverPix(int bi) {
     Book& b = books[bi];
     if (b.coverPix) return true;
     if (!b.cover) return false;
+    int w, h;
+    coverSize(b, &w, &h);
     LGFX_Sprite* sp = new LGFX_Sprite();
     sp->setPsram(true);
     sp->setColorDepth(lgfx::grayscale_8bit);
-    if (!sp->createSprite(CELL_W, COVER_H)) { delete sp; return false; }
+    if (!sp->createSprite(w, h)) { delete sp; return false; }
     sp->fillSprite(TFT_WHITE);
-    sp->drawJpg(b.cover, b.coverLen, 0, 0, CELL_W, COVER_H, 0, 0, 1.0f, 0.0f, datum_t::middle_center);
+    sp->drawJpg(b.cover, b.coverLen, 0, 0, w, h, 0, 0, 1.0f, 0.0f, datum_t::middle_center);
     b.coverPix = sp;
     return true;
 }
@@ -2067,12 +2127,12 @@ bool openableOffline(int bi) {
 int cellX(int slot) { return GRID_X0 + (slot % GRID_COLS) * (CELL_W + CELL_GAP_X); }
 int cellY(int slot) { return GRID_Y0 + (slot / GRID_COLS) * (CELL_H + CELL_GAP_Y); }
 
-// -1 = no bar (unread), -2 = "p. N" text (total unknown), else filled pixels
-int barFill(const Book& b) {
-    if (b.finished) return CELL_W;
-    if (b.page > 0 && b.total > 0) return max(4, (int)(CELL_W * bookProgress(b)));
-    if (b.page > 0) return -2;
-    return -1;
+// Filled pixels of a progress bar w wide; -1 = no bar (not started)
+int barFill(const Book& b, int w) {
+    if (b.finished) return w;
+    if (b.page <= 0) return -1;
+    if (b.total <= 0) return 4;   // started, length not known yet
+    return constrain((int)(w * bookProgress(b)), 4, w);
 }
 
 String pillLabel() {
@@ -2117,63 +2177,65 @@ void drawLibHeader() {
     M5.Display.fillRect(0, HDR_H - 3, SCREEN_W, 3, TFT_BLACK);
 }
 
+// Where a book's cover sits in its cell: centred, bottom-aligned in the box
+void coverRect(int slot, int bi, int* cx, int* cy, int* cw, int* ch) {
+    coverSize(books[bi], cw, ch);
+    *cx = cellX(slot) + (CELL_W - *cw) / 2;
+    *cy = cellY(slot) + COVER_H - *ch;
+}
+
 void drawCellCover(int slot, int bi) {
-    int x = cellX(slot), y = cellY(slot);
     Book& b = books[bi];
     if (b.cover) {
         b.coverUsed = ++coverTick;
-        if (decodeCoverPix(bi)) {
-            b.coverPix->pushSprite(&M5.Display, x, y);
-        } else {   // out of memory: draw straight from the JPEG
-            M5.Display.fillRect(x, y, CELL_W, COVER_H, TFT_WHITE);
-            M5.Display.drawJpg(b.cover, b.coverLen, x, y, CELL_W, COVER_H, 0, 0,
-                               1.0f, 0.0f, datum_t::middle_center);
-        }
-    } else {
-        M5.Display.fillRect(x, y, CELL_W, COVER_H, TFT_LIGHTGREY);
+        decodeCoverPix(bi);
     }
-    M5.Display.drawRect(x, y, CELL_W, COVER_H, TFT_BLACK);
-    M5.Display.drawRect(x + 1, y + 1, CELL_W - 2, COVER_H - 2, TFT_BLACK);
+    int x, y, w, h;
+    coverRect(slot, bi, &x, &y, &w, &h);
+    if (b.coverPix) {
+        b.coverPix->pushSprite(&M5.Display, x, y);
+    } else if (b.cover) {   // out of memory: draw straight from the JPEG
+        M5.Display.fillRect(x, y, w, h, TFT_WHITE);
+        M5.Display.drawJpg(b.cover, b.coverLen, x, y, w, h, 0, 0, 1.0f, 0.0f, datum_t::middle_center);
+    } else {
+        M5.Display.fillRect(x, y, w, h, GRAY_LIGHT);
+    }
+    M5.Display.drawRect(x, y, w, h, TFT_BLACK);
 
     if (libOffline && !openableOffline(bi)) {   // can't open this one right now
-        int by = y + COVER_H - 34;
-        M5.Display.fillRect(x + 6, by, CELL_W - 12, 28, TFT_WHITE);
-        M5.Display.drawRect(x + 6, by, CELL_W - 12, 28, TFT_BLACK);
+        int by = y + h - 34;
+        M5.Display.fillRect(x + 6, by, w - 12, 28, TFT_WHITE);
+        M5.Display.drawRect(x + 6, by, w - 12, 28, TFT_BLACK);
         M5.Display.setFont(F_SMALL);
         M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
         M5.Display.setTextDatum(middle_center);
-        M5.Display.drawString("Needs WiFi", x + CELL_W / 2, by + 14);
+        M5.Display.drawString("Needs WiFi", x + w / 2, by + 14);
         M5.Display.setTextDatum(top_left);
     }
 }
 
+// Cover, then a progress bar as wide as the cover (none until started),
+// then the title in up to 2 lines from the cover's left edge
 void drawCell(int slot, int bi) {
     const Book& b = books[bi];
-    int x = cellX(slot), y = cellY(slot);
+    M5.Display.fillRect(cellX(slot), cellY(slot), CELL_W, CELL_H, TFT_WHITE);
     drawCellCover(slot, bi);
+    int x, y, w, h;
+    coverRect(slot, bi, &x, &y, &w, &h);
 
-    // Title, up to 2 lines
+    int by = cellY(slot) + COVER_H + BAR_GAP;
+    int fill = barFill(b, w);
+    if (fill >= 0) {
+        M5.Display.fillRect(x, by, w, BAR_H, GRAY_LIGHT);
+        M5.Display.fillRect(x, by, fill, BAR_H, TFT_BLACK);
+    }
+
     M5.Display.setFont(F_SMALLB);
     M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
     char lines[2][48];
-    int n = wordWrap(b.title, CELL_W, 2, lines);
-    for (int l = 0; l < n; l++) M5.Display.drawString(lines[l], x, y + COVER_H + 7 + l * 21);
-
-    // Progress
-    int by = y + COVER_H + 54;
-    int fill = barFill(b);
-    if (fill == -2) {
-        char p[24];
-        snprintf(p, sizeof(p), "p. %d", b.page + 1);
-        M5.Display.setFont(F_SMALL);
-        M5.Display.setTextColor(TFT_DARKGREY, TFT_WHITE);
-        M5.Display.drawString(p, x, by - 4);
-    } else if (fill < 0) {
-        M5.Display.drawRoundRect(x, by, CELL_W, 8, 4, TFT_LIGHTGREY);
-    } else {
-        M5.Display.drawRoundRect(x, by, CELL_W, 8, 4, TFT_BLACK);
-        M5.Display.fillRoundRect(x, by, fill, 8, 4, TFT_BLACK);
-    }
+    int n = wordWrap(b.title, cellX(slot) + CELL_W - x, 2, lines);
+    int ty = by + BAR_H + TITLE_GAP;
+    for (int l = 0; l < n; l++) M5.Display.drawString(lines[l], x, ty + l * TITLE_LINE_H);
 }
 
 void drawLibFooter() {
@@ -2226,7 +2288,7 @@ uint32_t visibleSignature() {
         int v = libPage * GRID_PER_PAGE + s;
         if (v >= viewCount) break;
         const Book& b = books[view[v]];
-        int vals[3] = { barFill(b), b.page, (int)(libOffline && !openableOffline(view[v])) };
+        int vals[3] = { barFill(b, CELL_W), b.page, (int)(libOffline && !openableOffline(view[v])) };
         h = fnv1a(b.id, strlen(b.id), h);
         h = fnv1a(b.title, strlen(b.title), h);
         h = fnv1a(vals, sizeof(vals), h);
@@ -2493,7 +2555,7 @@ void onCover(CoverMsg& c) {
             int v = libPage * GRID_PER_PAGE + s;
             if (v < viewCount && view[v] == bi) {
                 resetFont();
-                drawCellCover(s, bi);
+                drawCell(s, bi);   // the cover's size moves the bar and title
                 if (!coverRefreshPending) coverPendingSince = millis();
                 coverRefreshPending = true;
                 break;
@@ -2534,6 +2596,7 @@ void initLibrary() {
     coverWantMutex = xSemaphoreCreateMutex();
     libListQueue = xQueueCreate(1, sizeof(LibListMsg));
     coverQueue = xQueueCreate(4, sizeof(CoverMsg));
+    purgeOldCoverDirs();
     if (!LittleFS.exists(COVER_DIR)) LittleFS.mkdir(COVER_DIR);
     Preferences prefs;
     prefs.begin("reader", true);
