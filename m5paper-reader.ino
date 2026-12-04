@@ -25,6 +25,8 @@
 #include <esp_sleep.h>
 #include <esp_wifi.h>
 #include <driver/gpio.h>
+#include <esp_efuse.h>
+#include <esp_efuse_table.h>   // debugBattery: ADC calibration fuse
 #include <Preferences.h>
 #include <LittleFS.h>
 #include <algorithm>
@@ -38,6 +40,7 @@
 // ═══════════════════════════════════════════════════════════
 
 #include "config.h"
+#include "battery.h"
 const char* WIFI_SSID   = CFG_WIFI_SSID;
 const char* WIFI_PASS   = CFG_WIFI_PASS;
 const char* SERVER_HOST = CFG_SERVER_HOST;
@@ -61,8 +64,8 @@ const int   SERVER_PORT = CFG_SERVER_PORT;
 #define CACHE_SLOTS     8       // total PSRAM cache slots
 #define FULL_REFRESH_EVERY 5    // page turns between full (quality) e-ink refreshes
 
-#define BATT_SHOW_PCT   20      // show the battery level on pages at or below this
-#define BATT_HIDE_PCT   25      // ...until it's back above this (charging)
+#define BATT_SHOW_PCT   50      // show the battery level on pages at or below this
+#define BATT_HIDE_PCT   55      // ...until it's back above this (charging)
 
 // Library: 3×3 cover grid
 #define HDR_H           64      // header height (title + sort pill)
@@ -935,6 +938,7 @@ bool connectWiFiLocked() {
     }
 
     WiFi.mode(WIFI_STA);
+    battRadio(true);
     // No modem power save: it adds ~100-200 ms latency to every request.
     // The radio is switched off entirely whenever the reader sleeps.
     WiFi.setSleep(false);
@@ -995,6 +999,7 @@ void shutdownWiFi() {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
     esp_wifi_stop();
+    battRadio(false);
     delay(10);  // let radio fully power down
     Serial.println("WiFi: off");
     netUnlock();
@@ -1454,39 +1459,87 @@ void stopPrefetch() {
 //  POWER MANAGEMENT
 // ═══════════════════════════════════════════════════════════
 
-// Battery level. The M5Paper reads the cell through a divider on GPIO 35.
-// M5Unified's getBatteryLevel() takes one ADC sample and maps 3.3–4.1 V
-// linearly to 0–100 %, so a nearly empty cell (~3.7 V) shows ~50 %, and a
-// sample taken while WiFi or the e-ink is drawing current reads low. So:
-// average many samples, only at quiet moments (boot, waking from light
-// sleep), smooth across readings, and convert with a Li-ion discharge curve.
+// Battery level. The M5Paper reads the cell through a divider on GPIO 35;
+// battery.h turns those readings, plus how long the device has been awake,
+// asleep and on WiFi, into a charge estimate. Readings are taken at quiet
+// moments only (boot, waking from light sleep): radio off, panel idle.
 // The level is only shown on pages when it's low (see drawPageImage).
-int  battMv    = 0;       // smoothed quiet voltage, 0 = no reading yet
-bool battShown = false;   // low: draw the level on pages
+BattState batt;
+bool battShown = false;          // low: draw the level on pages
+int64_t battLastUs = 0;          // esp_timer time of the last battAccount()
+int64_t battSleepUs = 0;         // light sleep since then
+int64_t battRadioUs = 0;         // radio on since then (closed periods)
+volatile int64_t battRadioSince = 0;   // radio on since this time, 0 = off
 
-int battPercent(int mv) {
-    // Resting voltage of a single Li-ion cell at each 5 % step, 100 % first
-    static const int16_t curve[] = { 4200, 4150, 4110, 4080, 4020, 3980, 3950, 3910, 3870, 3850,
-                                     3840, 3820, 3800, 3790, 3770, 3750, 3730, 3710, 3690, 3610, 3270 };
-    const int n = sizeof(curve) / sizeof(curve[0]);
-    if (mv >= curve[0]) return 100;
-    for (int i = 1; i < n; i++) {
-        if (mv >= curve[i]) {
-            int pct = (n - 1 - i) * 5;
-            return pct + 5 * (mv - curve[i]) / (curve[i - 1] - curve[i]);
-        }
+void battRadio(bool on) {
+    int64_t now = esp_timer_get_time();
+    if (on) {
+        if (!battRadioSince) battRadioSince = now;
+    } else if (battRadioSince) {
+        battRadioUs += now - battRadioSince;
+        battRadioSince = 0;
     }
-    return 0;
 }
 
-void sampleBattery() {
+// esp_light_sleep_start(), counting the time asleep (esp_timer keeps
+// running through light sleep)
+void battLightSleep() {
+    int64_t t0 = esp_timer_get_time();
+    esp_light_sleep_start();
+    battSleepUs += esp_timer_get_time() - t0;
+}
+
+// Count the use since the last call into the estimate
+void battAccount() {
+    int64_t now = esp_timer_get_time();
+    int64_t radio = battRadioUs;
+    int64_t since = battRadioSince;
+    if (since) { radio += now - since; battRadioSince = now; }
+    int64_t total = now - battLastUs;
+    int64_t sleep = std::min(battSleepUs, total);
+    float mah = ((total - sleep) * BATT_MA_AWAKE + radio * BATT_MA_WIFI + sleep * BATT_MA_SLEEP) / 3.6e9f;
+    battCount(batt, mah);
+    battLastUs = now;
+    battSleepUs = battRadioUs = 0;
+}
+
+void loadBattery() {
+    battInit(batt);
+    Preferences prefs;
+    if (prefs.begin("batt", true)) {
+        BattState saved;
+        if (prefs.getBytes("state", &saved, sizeof(saved)) == sizeof(saved) && saved.valid &&
+            isfinite(saved.pct) && isfinite(saved.rate) && isfinite(saved.bias))
+            batt = saved;
+        prefs.end();
+    }
+    battLastUs = esp_timer_get_time();
+}
+
+// On power-off; the count stops while the device is off
+void saveBattery() {
+    battAccount();
+    if (!batt.valid) return;
+    Preferences prefs;
+    if (!prefs.begin("batt", false)) return;
+    prefs.putBytes("state", &batt, sizeof(batt));
+    prefs.end();
+}
+
+int battReadMv() {
     int32_t sum = 0;
     const int samples = 16;
     for (int i = 0; i < samples; i++) sum += M5.Power.getBatteryVoltage();
-    int mv = sum / samples;
+    return sum / samples;
+}
+
+// rested: the first reading after a power-on (the cell has been resting)
+void sampleBattery(bool rested) {
+    battAccount();
+    int mv = battReadMv();
     if (mv <= 0) return;
-    battMv = battMv ? (battMv * 3 + mv) / 4 : mv;
-    int pct = battPercent(battMv);
+    battMeasure(batt, mv, rested);
+    int pct = battShownPct(batt);
     if (pct <= BATT_SHOW_PCT)      battShown = true;
     else if (pct > BATT_HIDE_PCT)  battShown = false;
 }
@@ -1606,6 +1659,7 @@ void powerOffNow() {
     gpio_wakeup_disable((gpio_num_t)BTN_B_PIN);
     gpio_wakeup_disable((gpio_num_t)BTN_C_PIN);
 
+    saveBattery();
     Serial.flush();
     M5.Power.powerOff();
 }
@@ -1635,7 +1689,7 @@ void enterErrorSleep() {
 
     configureGpioWake();
     esp_sleep_enable_timer_wakeup(remainingMs * 1000ULL);
-    esp_light_sleep_start();
+    battLightSleep();
 
     if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER) return;  // retry is due
 
@@ -1658,7 +1712,7 @@ void enterLightSleep() {
     configureGpioWake();
     esp_sleep_enable_timer_wakeup((uint64_t)SHUTDOWN_MS * 1000ULL);
 
-    esp_light_sleep_start();
+    battLightSleep();
 
     // ── Woke up ──
     if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER) {
@@ -1668,7 +1722,7 @@ void enterLightSleep() {
     }
 
     Serial.println("Woke from light sleep (user input)");
-    sampleBattery();   // radio off, panel idle: a quiet moment (< 1 ms)
+    sampleBattery(false);   // radio off, panel idle: a quiet moment (< 1 ms)
 
     lastActivity = millis();
     lastInput = millis();
@@ -2875,7 +2929,7 @@ void drawPageImage(const uint8_t* data, int len) {
     // Battery level (top-left), only when it's getting low
     if (battShown) {
         char battStr[8];
-        snprintf(battStr, sizeof(battStr), "%d%%", battPercent(battMv));
+        snprintf(battStr, sizeof(battStr), "%d%%", battShownPct(batt));
         M5.Display.setTextSize(2);
         M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
         M5.Display.fillRect(0, 0, 60, 22, TFT_WHITE);
@@ -3126,6 +3180,25 @@ void debugScreenshot() {
     Serial.println("ENDSHOT");
 }
 
+void debugBattery() {
+    uint32_t vref = 0;
+    esp_efuse_read_field_blob(ESP_EFUSE_ADC_VREF, &vref, 5);
+    int mn = 99999, mx = 0; int32_t sum = 0;
+    const int n = 64;
+    for (int i = 0; i < n; i++) {
+        int v = M5.Power.getBatteryVoltage();
+        sum += v; mn = std::min(mn, v); mx = std::max(mx, v);
+    }
+    battAccount();
+    Serial.printf("BATT raw mean=%d min=%d max=%d efuse_vref=0x%02x | pct=%d.%d (+-%d.%d) cap=%dmAh bias=%dmV (+-%d) "
+                  "step=%dmAh last=%d full=%d shown=%d\n",
+                  (int)(sum / n), mn, mx, (unsigned)vref,
+                  (int)(batt.pct * 10) / 10, (int)(batt.pct * 10) % 10,
+                  (int)(sqrtf(batt.pp) * 10) / 10, (int)(sqrtf(batt.pp) * 10) % 10,
+                  (int)(100 / batt.rate), (int)batt.bias, (int)sqrtf(batt.bb),
+                  (int)batt.stepMah, batt.lastMv, batt.fullMv, battShown);
+}
+
 void debugWifiScan() {
     netLock();
     if (WiFi.getMode() == WIFI_OFF) WiFi.mode(WIFI_STA);
@@ -3190,6 +3263,11 @@ void debugSerialCommands() {
         } else if (strcmp(buf, "wififorget") == 0) {
             wifiApChannel = 0;
             wifiLease.valid = false;
+        } else if (strcmp(buf, "batt") == 0) {
+            debugBattery();
+        } else if (strcmp(buf, "battsample") == 0) {
+            sampleBattery(false);   // as on a wake (debug builds don't sleep)
+            debugBattery();
         } else if (strcmp(buf, "off") == 0 && state == S_READING) {
             enterShutdown();   // as after SHUTDOWN_MS idle: save the page, power off
         }
@@ -3253,7 +3331,8 @@ void setup() {
     Serial.printf("Heap: %u  PSRAM: %u\n", (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
 
     initCache();
-    sampleBattery();          // before the radio is on
+    loadBattery();
+    sampleBattery(true);      // before the radio is on
     WiFi.persistent(false);   // we pass the credentials every time: don't write them to flash
     WiFi.onEvent(onWiFiEvent);
     loadWifiAp();
